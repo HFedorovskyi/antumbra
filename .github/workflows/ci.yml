@@ -1,0 +1,26 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unit-and-lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Run CoreNext pure-C unit tests
+        run: make -C corenext test
+
+      - name: Check packaging scripts syntax
+        run: |
+          sh -n packaging/rootless/DEBIAN/postinst
+          sh -n packaging/rootless/DEBIAN/prerm
+          sh -n packaging/rootless/DEBIAN/postrm
+          bash -n packaging/build_deb.sh
+          grep -q 'Version: @VERSION@' packaging/rootless/DEBIAN/control.in

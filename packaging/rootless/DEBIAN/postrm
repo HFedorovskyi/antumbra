@@ -1,0 +1,12 @@
+#!/bin/sh
+set -e
+
+BASEBIN="/var/jb/basebin"
+
+case "$1" in
+    purge)
+        rm -f "$BASEBIN/corenext_targets.txt" "$BASEBIN/systemhook.dylib.orig"
+        ;;
+esac
+
+exit 0

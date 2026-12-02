@@ -1,0 +1,761 @@
+#import "core_objc.h"
+
+#import <Foundation/Foundation.h>
+#include <mach-o/dyld.h>
+#include <objc/message.h>
+#include <objc/runtime.h>
+#include <os/lock.h>
+#include <stdatomic.h>
+#include <string.h>
+
+#include "../policy/path_norm.h"
+
+static core_diag_ring_t *g_objc_diag = NULL;
+
+typedef struct {
+    uintptr_t hook_stripped;
+    const void *orig_imp;
+} core_swizzle_rec_t;
+
+#define CORE_MAX_SWIZZLES 64
+static core_swizzle_rec_t g_swizzles[CORE_MAX_SWIZZLES];
+static _Atomic size_t g_swizzle_cnt = 0;
+static os_unfair_lock g_swizzle_lock = OS_UNFAIR_LOCK_INIT;
+
+static BOOL (*orig_fileExistsAtPath)(id, SEL, NSString *);
+static BOOL (*orig_fileExistsAtPathIsDir)(id, SEL, NSString *, BOOL *);
+static BOOL (*orig_isReadableFileAtPath)(id, SEL, NSString *);
+static BOOL (*orig_isWritableFileAtPath)(id, SEL, NSString *);
+static BOOL (*orig_isExecutableFileAtPath)(id, SEL, NSString *);
+static BOOL (*orig_isDeletableFileAtPath)(id, SEL, NSString *);
+static NSDictionary *(*orig_attributesOfItemAtPath)(id, SEL, NSString *, NSError **);
+static NSArray<NSString *> *(*orig_contentsOfDirectoryAtPath)(id, SEL, NSString *, NSError **);
+static NSArray<NSURL *> *(*orig_contentsOfDirectoryAtURL)(id, SEL, NSURL *, NSArray<NSURLResourceKey> *, NSDirectoryEnumerationOptions, NSError **);
+static BOOL (*orig_createFileAtPath)(id, SEL, NSString *, NSData *, NSDictionary<NSFileAttributeKey, id> *);
+static NSString *(*orig_destinationOfSymbolicLinkAtPath)(id, SEL, NSString *, NSError **);
+static BOOL (*orig_urlCheckReachable)(id, SEL, NSError **);
+static BOOL (*orig_urlGetResourceValue)(id, SEL, id *, NSURLResourceKey, NSError **);
+static NSURL *(*orig_urlResolvingSymlinks)(id, SEL);
+static NSURL *(*orig_urlFilePathURL)(id, SEL);
+static NSURL *(*orig_urlFileReferenceURL)(id, SEL);
+static NSString *(*orig_strResolvingSymlinks)(id, SEL);
+static BOOL (*orig_strWriteToFile)(id, SEL, NSString *, BOOL, NSStringEncoding, NSError **);
+static BOOL (*orig_dataWriteToFileAtom)(id, SEL, NSString *, BOOL);
+static BOOL (*orig_dataWriteToFileOpts)(id, SEL, NSString *, NSDataWritingOptions, NSError **);
+static NSArray<NSBundle *> *(*orig_allBundles)(id, SEL);
+static NSArray<NSBundle *> *(*orig_allFrameworks)(id, SEL);
+static NSBundle *(*orig_bundleWithPath)(id, SEL, NSString *);
+static NSBundle *(*orig_bundleWithURL)(id, SEL, NSURL *);
+static NSBundle *(*orig_bundleWithIdentifier)(id, SEL, NSString *);
+static NSBundle *(*orig_bundleForClass)(id, SEL, Class);
+static id (*orig_objectForInfoKey)(id, SEL, NSString *);
+static BOOL (*orig_canOpenURL)(id, SEL, NSURL *);
+static void (*orig_setDelegate)(id, SEL, id);
+static _Atomic bool g_uikit_url_installed = false;
+static _Atomic bool g_licel_installed = false;
+static _Atomic bool g_licel_seen = false;
+static _Atomic bool g_transakt_installed = false;
+static _Atomic bool g_mp_installed = false;
+static NSDictionary<NSString *, NSString *> *(*orig_procEnvironment)(id, SEL);
+
+static NSError *make_no_such_file_err(NSString *path) {
+    NSDictionary *info = path ? @{ NSFilePathErrorKey : path } : nil;
+    return [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileReadNoSuchFileError userInfo:info];
+}
+
+static NSError *make_write_perm_err(NSString *path) {
+    NSDictionary *info = path ? @{ NSFilePathErrorKey : path } : nil;
+    return [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileWriteNoPermissionError userInfo:info];
+}
+
+bool core_objc_is_hidden_image_path(const char *path) {
+    if (!path) return false;
+    return core_path_is_restricted(path) ||
+           strstr(path, "CoreNext") != NULL ||
+           strstr(path, "TweakInject") != NULL ||
+           strstr(path, "ellekit") != NULL ||
+           strstr(path, "libinjector") != NULL ||
+           strstr(path, "systemhook") != NULL ||
+           strstr(path, "Substrate") != NULL ||
+           strstr(path, "libsandy") != NULL ||
+           strstr(path, "libroot") != NULL ||
+           strstr(path, "Shadow") != NULL;
+}
+
+bool core_objc_is_hidden_class(Class cls) {
+    if (!cls) return false;
+    const char *img = class_getImageName(cls);
+    return img ? core_objc_is_hidden_image_path(img) : false;
+}
+
+const void *core_objc_lookup_orig_imp(const void *hook_addr) {
+    if (!hook_addr) return NULL;
+    uintptr_t stripped = ((uintptr_t)hook_addr) & 0x7fffffffffULL;
+    size_t cnt = atomic_load_explicit(&g_swizzle_cnt, memory_order_acquire);
+    if (cnt > CORE_MAX_SWIZZLES) cnt = CORE_MAX_SWIZZLES;
+    for (size_t i = 0; i < cnt; i++) {
+        if (g_swizzles[i].hook_stripped == stripped) {
+            return g_swizzles[i].orig_imp;
+        }
+    }
+    return NULL;
+}
+
+static bool nsstr_is_restricted(NSString *path) {
+    if (!path || [path length] == 0) return false;
+    const char *u = [path UTF8String];
+    return u && core_path_is_restricted(u);
+}
+
+static bool nsstr_is_restricted_write(NSString *path) {
+    if (!path || [path length] == 0) return false;
+    const char *u = [path UTF8String];
+    if (!u) return false;
+    if (core_path_is_restricted(u)) return true;
+    char norm[1024];
+    if (!core_path_normalize(u, norm, sizeof(norm))) return false;
+    return strncmp(norm, "/private/", 9) == 0 && strchr(norm + 9, '/') == NULL;
+}
+
+static bool nsurl_is_restricted(NSURL *url) {
+    if (!url || ![url isFileURL]) return false;
+    return nsstr_is_restricted([url path]);
+}
+
+static void objc_logf(const char *tag, const char *detail) {
+    if (!g_objc_diag) return;
+    char line[CORE_DIAG_LINE_MAX];
+    snprintf(line, sizeof(line), "%s %s", tag, detail ? detail : "");
+    core_diag_ring_push(g_objc_diag, line);
+}
+
+static bool is_hidden_bundle(NSBundle *b) {
+    NSString *p = [b bundlePath];
+    if (!p) return false;
+    const char *utf8 = [p UTF8String];
+    return utf8 && core_objc_is_hidden_image_path(utf8);
+}
+
+static BOOL hook_fileExistsAtPath(id self, SEL _cmd, NSString *path) {
+    if (path) {
+        const char *u = [path UTF8String];
+        if (u && core_path_is_restricted(u)) {
+            objc_logf("BLOCK_NSFM", u);
+            return NO;
+        }
+    }
+    return orig_fileExistsAtPath(self, _cmd, path);
+}
+
+static BOOL hook_fileExistsAtPathIsDir(id self, SEL _cmd, NSString *path, BOOL *isDir) {
+    if (path) {
+        const char *u = [path UTF8String];
+        if (u && core_path_is_restricted(u)) {
+            objc_logf("BLOCK_NSFM_DIR", u);
+            if (isDir) *isDir = NO;
+            return NO;
+        }
+    }
+    return orig_fileExistsAtPathIsDir(self, _cmd, path, isDir);
+}
+
+static BOOL hook_isReadableFileAtPath(id self, SEL _cmd, NSString *path) {
+    if (nsstr_is_restricted(path)) {
+        objc_logf("BLOCK_NSFM_READ", [path UTF8String]);
+        return NO;
+    }
+    return orig_isReadableFileAtPath(self, _cmd, path);
+}
+
+static BOOL hook_isWritableFileAtPath(id self, SEL _cmd, NSString *path) {
+    if (nsstr_is_restricted(path)) {
+        objc_logf("BLOCK_NSFM_WRITE", [path UTF8String]);
+        return NO;
+    }
+    return orig_isWritableFileAtPath(self, _cmd, path);
+}
+
+static BOOL hook_isExecutableFileAtPath(id self, SEL _cmd, NSString *path) {
+    if (nsstr_is_restricted(path)) {
+        objc_logf("BLOCK_NSFM_EXEC", [path UTF8String]);
+        return NO;
+    }
+    return orig_isExecutableFileAtPath(self, _cmd, path);
+}
+
+static BOOL hook_isDeletableFileAtPath(id self, SEL _cmd, NSString *path) {
+    if (nsstr_is_restricted(path)) {
+        objc_logf("BLOCK_NSFM_DEL", [path UTF8String]);
+        return NO;
+    }
+    return orig_isDeletableFileAtPath(self, _cmd, path);
+}
+
+static NSDictionary *hook_attributesOfItemAtPath(id self, SEL _cmd, NSString *path, NSError **error) {
+    if (nsstr_is_restricted(path)) {
+        objc_logf("BLOCK_NSFM_ATTR", [path UTF8String]);
+        if (error) *error = make_no_such_file_err(path);
+        return nil;
+    }
+    return orig_attributesOfItemAtPath(self, _cmd, path, error);
+}
+
+static NSArray<NSString *> *hook_contentsOfDirectoryAtPath(id self, SEL _cmd, NSString *path, NSError **error) {
+    if (nsstr_is_restricted(path)) {
+        objc_logf("BLOCK_NSFM_LIST", [path UTF8String]);
+        if (error) *error = make_no_such_file_err(path);
+        return nil;
+    }
+    NSArray<NSString *> *raw = orig_contentsOfDirectoryAtPath(self, _cmd, path, error);
+    if (!raw || [raw count] == 0) return raw;
+    NSMutableArray<NSString *> *kept = [NSMutableArray arrayWithCapacity:[raw count]];
+    for (NSString *entry in raw) {
+        NSString *full = path ? [path stringByAppendingPathComponent:entry] : entry;
+        if (!nsstr_is_restricted(full)) [kept addObject:entry];
+    }
+    return [kept count] == [raw count] ? raw : [kept copy];
+}
+
+static NSArray<NSURL *> *hook_contentsOfDirectoryAtURL(
+    id self, SEL _cmd, NSURL *url, NSArray<NSURLResourceKey> *keys,
+    NSDirectoryEnumerationOptions mask, NSError **error) {
+    if (nsurl_is_restricted(url)) {
+        objc_logf("BLOCK_NSFM_LISTURL", [[url path] UTF8String]);
+        if (error) *error = make_no_such_file_err([url path]);
+        return nil;
+    }
+    NSArray<NSURL *> *raw = orig_contentsOfDirectoryAtURL(self, _cmd, url, keys, mask, error);
+    if (!raw || [raw count] == 0) return raw;
+    NSMutableArray<NSURL *> *kept = [NSMutableArray arrayWithCapacity:[raw count]];
+    for (NSURL *item in raw) {
+        if (!nsurl_is_restricted(item)) [kept addObject:item];
+    }
+    return [kept count] == [raw count] ? raw : [kept copy];
+}
+
+static BOOL hook_createFileAtPath(id self, SEL _cmd, NSString *path, NSData *data,
+                                  NSDictionary<NSFileAttributeKey, id> *attr) {
+    if (nsstr_is_restricted_write(path)) {
+        objc_logf("BLOCK_NSFM_CREATE", [path UTF8String]);
+        return NO;
+    }
+    return orig_createFileAtPath(self, _cmd, path, data, attr);
+}
+
+static NSString *hook_destinationOfSymbolicLinkAtPath(id self, SEL _cmd, NSString *path, NSError **error) {
+    if (nsstr_is_restricted(path)) {
+        objc_logf("BLOCK_NSFM_LINK", [path UTF8String]);
+        if (error) *error = make_no_such_file_err(path);
+        return nil;
+    }
+    NSString *dst = orig_destinationOfSymbolicLinkAtPath(self, _cmd, path, error);
+    if (dst && nsstr_is_restricted(dst)) {
+        objc_logf("BLOCK_NSFM_LINKDST", [dst UTF8String]);
+        if (error) *error = make_no_such_file_err(path);
+        return nil;
+    }
+    return dst;
+}
+
+static BOOL hook_urlCheckReachable(id self, SEL _cmd, NSError **error) {
+    if (nsurl_is_restricted((NSURL *)self)) {
+        objc_logf("BLOCK_NSURL_REACH", [[(NSURL *)self path] UTF8String]);
+        if (error) *error = make_no_such_file_err([(NSURL *)self path]);
+        return NO;
+    }
+    return orig_urlCheckReachable(self, _cmd, error);
+}
+
+static BOOL hook_urlGetResourceValue(id self, SEL _cmd, id *value, NSURLResourceKey key, NSError **error) {
+    if (nsurl_is_restricted((NSURL *)self)) {
+        objc_logf("BLOCK_NSURL_RES", [[(NSURL *)self path] UTF8String]);
+        if (value) *value = nil;
+        if (error) *error = make_no_such_file_err([(NSURL *)self path]);
+        return NO;
+    }
+    return orig_urlGetResourceValue(self, _cmd, value, key, error);
+}
+
+static NSURL *hook_urlResolvingSymlinks(id self, SEL _cmd) {
+    NSURL *res = orig_urlResolvingSymlinks(self, _cmd);
+    if (nsurl_is_restricted((NSURL *)self) || nsurl_is_restricted(res)) {
+        objc_logf("BLOCK_NSURL_SYML", [[(NSURL *)self path] UTF8String]);
+        return [(NSURL *)self URLByStandardizingPath];
+    }
+    return res;
+}
+
+static NSURL *hook_urlFilePathURL(id self, SEL _cmd) {
+    NSURL *res = orig_urlFilePathURL(self, _cmd);
+    if (nsurl_is_restricted(res)) {
+        objc_logf("BLOCK_NSURL_FPATH", [[res path] UTF8String]);
+        return nil;
+    }
+    return res;
+}
+
+static NSURL *hook_urlFileReferenceURL(id self, SEL _cmd) {
+    NSURL *res = orig_urlFileReferenceURL(self, _cmd);
+    if (nsurl_is_restricted((NSURL *)self) || nsurl_is_restricted(res)) {
+        objc_logf("BLOCK_NSURL_FREF", [[(NSURL *)self path] UTF8String]);
+        return nil;
+    }
+    return res;
+}
+
+static NSString *hook_strResolvingSymlinks(id self, SEL _cmd) {
+    NSString *res = orig_strResolvingSymlinks(self, _cmd);
+    if (nsstr_is_restricted((NSString *)self) || nsstr_is_restricted(res)) {
+        objc_logf("BLOCK_NSSTR_SYML", [(NSString *)self UTF8String]);
+        return [(NSString *)self stringByStandardizingPath];
+    }
+    return res;
+}
+
+static BOOL hook_strWriteToFile(id self, SEL _cmd, NSString *path, BOOL useAux,
+                                NSStringEncoding enc, NSError **error) {
+    if (nsstr_is_restricted_write(path)) {
+        objc_logf("BLOCK_NSSTR_WRITE", [path UTF8String]);
+        if (error) *error = make_write_perm_err(path);
+        return NO;
+    }
+    return orig_strWriteToFile(self, _cmd, path, useAux, enc, error);
+}
+
+static BOOL hook_dataWriteToFileAtom(id self, SEL _cmd, NSString *path, BOOL useAux) {
+    if (nsstr_is_restricted_write(path)) {
+        objc_logf("BLOCK_NSDATA_WRITE", [path UTF8String]);
+        return NO;
+    }
+    return orig_dataWriteToFileAtom(self, _cmd, path, useAux);
+}
+
+static BOOL hook_dataWriteToFileOpts(id self, SEL _cmd, NSString *path,
+                                     NSDataWritingOptions opts, NSError **error) {
+    if (nsstr_is_restricted_write(path)) {
+        objc_logf("BLOCK_NSDATA_WRITE_OPT", [path UTF8String]);
+        if (error) *error = make_write_perm_err(path);
+        return NO;
+    }
+    return orig_dataWriteToFileOpts(self, _cmd, path, opts, error);
+}
+
+static NSDictionary<NSString *, NSString *> *hook_procEnvironment(id self, SEL _cmd) {
+    NSDictionary<NSString *, NSString *> *raw = orig_procEnvironment(self, _cmd);
+    if (!raw || (!raw[@"DYLD_INSERT_LIBRARIES"] && !raw[@"_MSSafeMode"] && !raw[@"DISABLE_TWEAKS"])) {
+        return raw;
+    }
+    NSMutableDictionary<NSString *, NSString *> *clean = [raw mutableCopy];
+    [clean removeObjectForKey:@"DYLD_INSERT_LIBRARIES"];
+    [clean removeObjectForKey:@"_MSSafeMode"];
+    [clean removeObjectForKey:@"DISABLE_TWEAKS"];
+    objc_logf("STRIP_PROC_ENV", "DYLD_INSERT_LIBRARIES");
+    return [clean copy];
+}
+
+static NSArray<NSBundle *> *filter_bundles(NSArray<NSBundle *> *raw) {
+    if (!raw || [raw count] == 0) return raw;
+    NSMutableArray<NSBundle *> *filtered = nil;
+    for (NSBundle *b in raw) {
+        if (is_hidden_bundle(b)) {
+            if (!filtered) {
+                filtered = [NSMutableArray arrayWithCapacity:[raw count]];
+                for (NSBundle *prev in raw) {
+                    if (prev == b) break;
+                    [filtered addObject:prev];
+                }
+            }
+            continue;
+        }
+        if (filtered) {
+            [filtered addObject:b];
+        }
+    }
+    return filtered ? [filtered copy] : raw;
+}
+
+static NSArray<NSBundle *> *hook_allBundles(id self, SEL _cmd) {
+    return filter_bundles(orig_allBundles(self, _cmd));
+}
+
+static NSArray<NSBundle *> *hook_allFrameworks(id self, SEL _cmd) {
+    return filter_bundles(orig_allFrameworks(self, _cmd));
+}
+
+static NSBundle *hook_bundleWithPath(id self, SEL _cmd, NSString *path) {
+    if (path && core_objc_is_hidden_image_path([path UTF8String])) {
+        objc_logf("BLOCK_BUNDLE_PATH", [path UTF8String]);
+        return nil;
+    }
+    NSBundle *b = orig_bundleWithPath(self, _cmd, path);
+    return (b && is_hidden_bundle(b)) ? nil : b;
+}
+
+static NSBundle *hook_bundleWithURL(id self, SEL _cmd, NSURL *url) {
+    if (url && [url isFileURL]) {
+        NSString *p = [url path];
+        if (p && core_objc_is_hidden_image_path([p UTF8String])) {
+            objc_logf("BLOCK_BUNDLE_URL", [p UTF8String]);
+            return nil;
+        }
+    }
+    NSBundle *b = orig_bundleWithURL(self, _cmd, url);
+    return (b && is_hidden_bundle(b)) ? nil : b;
+}
+
+static NSBundle *hook_bundleWithIdentifier(id self, SEL _cmd, NSString *ident) {
+    if (ident) {
+        const char *u = [ident UTF8String];
+        if (u && (strstr(u, "cydia") || strstr(u, "sileo") || strstr(u, "opa334") ||
+                  strstr(u, "ellekit") || strstr(u, "corenext") || strstr(u, "coolstar"))) {
+            objc_logf("BLOCK_BUNDLE_ID", u);
+            return nil;
+        }
+    }
+    NSBundle *b = orig_bundleWithIdentifier(self, _cmd, ident);
+    if (b && is_hidden_bundle(b)) {
+        objc_logf("BLOCK_BUNDLE_ID", ident ? [ident UTF8String] : "");
+        return nil;
+    }
+    return b;
+}
+
+static NSBundle *hook_bundleForClass(id self, SEL _cmd, Class aClass) {
+    if (core_objc_is_hidden_class(aClass)) {
+        objc_logf("BLOCK_BUNDLE_CLS", class_getName(aClass));
+        return nil;
+    }
+    NSBundle *b = orig_bundleForClass(self, _cmd, aClass);
+    return (b && is_hidden_bundle(b)) ? nil : b;
+}
+
+static id hook_objectForInfoKey(id self, SEL _cmd, NSString *key) {
+    if (key && [key isEqualToString:@"SignerIdentity"]) {
+        objc_logf("BLOCK_INFO_KEY", "SignerIdentity");
+        return nil;
+    }
+    return orig_objectForInfoKey(self, _cmd, key);
+}
+
+static BOOL is_jb_scheme(NSString *scheme) {
+    if (!scheme) return NO;
+    NSString *low = [scheme lowercaseString];
+    return [low isEqualToString:@"cydia"] || [low isEqualToString:@"sileo"] ||
+           [low isEqualToString:@"zbra"] || [low isEqualToString:@"zebra"] ||
+           [low isEqualToString:@"undecimus"] || [low isEqualToString:@"filza"] ||
+           [low isEqualToString:@"activator"] || [low isEqualToString:@"santander"];
+}
+
+static BOOL hook_canOpenURL(id self, SEL _cmd, NSURL *url) {
+    if (url && is_jb_scheme([url scheme])) {
+        objc_logf("BLOCK_URL", [[url scheme] UTF8String]);
+        return NO;
+    }
+    return orig_canOpenURL(self, _cmd, url);
+}
+
+static void hook_setDelegate(id self, SEL _cmd, id delegate) {
+    const char *cname = delegate ? class_getName(object_getClass(delegate)) : "(nil)";
+    const char *img = delegate ? class_getImageName(object_getClass(delegate)) : NULL;
+    if (delegate && !img) {
+        objc_logf("LICEL_BLOCK_PROXY", cname);
+        return;
+    }
+    objc_logf("LICEL_PASS_DELEGATE", cname);
+    if (orig_setDelegate) {
+        orig_setDelegate(self, _cmd, delegate);
+    }
+}
+
+static _Atomic uint32_t g_licel_scanned_cnt = 0;
+
+static bool has_licel_runtime(const char *loaded_path) {
+    if (atomic_load_explicit(&g_licel_seen, memory_order_acquire)) return true;
+    if (loaded_path) {
+        if (strstr(loaded_path, "/ios_runtime.framework/ios_runtime") != NULL) {
+            atomic_store_explicit(&g_licel_seen, true, memory_order_release);
+            return true;
+        }
+        return false;
+    }
+    uint32_t cnt = _dyld_image_count();
+    uint32_t prev = atomic_load_explicit(&g_licel_scanned_cnt, memory_order_relaxed);
+    if (cnt == prev) return false;
+    atomic_store_explicit(&g_licel_scanned_cnt, cnt, memory_order_relaxed);
+    for (uint32_t i = 0; i < cnt; i++) {
+        const char *name = _dyld_get_image_name(i);
+        if (name && strstr(name, "/ios_runtime.framework/ios_runtime") != NULL) {
+            atomic_store_explicit(&g_licel_seen, true, memory_order_release);
+            return true;
+        }
+    }
+    return false;
+}
+
+static void record_swizzle(IMP repl, IMP orig) {
+    if (!repl || !orig) return;
+    os_unfair_lock_lock(&g_swizzle_lock);
+    size_t idx = atomic_load_explicit(&g_swizzle_cnt, memory_order_relaxed);
+    if (idx < CORE_MAX_SWIZZLES) {
+        g_swizzles[idx].hook_stripped = ((uintptr_t)repl) & 0x7fffffffffULL;
+        g_swizzles[idx].orig_imp = (const void *)orig;
+        atomic_store_explicit(&g_swizzle_cnt, idx + 1, memory_order_release);
+    }
+    os_unfair_lock_unlock(&g_swizzle_lock);
+}
+
+static void swizzle_method(Class cls, SEL sel, IMP repl, IMP *out_orig, bool is_class_method) {
+    if (!cls) return;
+    Method m = is_class_method ? class_getClassMethod(cls, sel) : class_getInstanceMethod(cls, sel);
+    if (!m) return;
+    IMP orig = method_setImplementation(m, repl);
+    *out_orig = orig;
+    record_swizzle(repl, orig);
+}
+
+static BOOL hook_transakt_yes(id self, SEL _cmd) {
+    (void)self;
+    (void)_cmd;
+    return YES;
+}
+
+static void try_install_transakt_adapter(void) {
+    if (atomic_load_explicit(&g_transakt_installed, memory_order_acquire)) return;
+    Class rootCls = objc_getClass("TransaktSDK.TKTIXGuardRootCheck");
+    if (!rootCls) return;
+
+    static const char *const kSecClasses[] = {
+        "TransaktSDK.TKTCompromisedFileCheck",
+        "TransaktSDK.TKTIXGuardRootCheck",
+        "TransaktSDK.TKTIXGuardCodeIntegrityCheck",
+        "TransaktSDK.TKTDebuggerCheck",
+        "TransaktSDK.TKTIXGuardDebuggerCheck",
+    };
+    SEL isSec = sel_registerName("isSecure");
+    int cnt = 0;
+    for (size_t i = 0; i < sizeof(kSecClasses) / sizeof(kSecClasses[0]); i++) {
+        Class c = objc_getClass(kSecClasses[i]);
+        if (c && class_getInstanceMethod(c, isSec)) {
+            IMP orig = NULL;
+            swizzle_method(c, isSec, (IMP)hook_transakt_yes, &orig, false);
+            cnt++;
+        }
+    }
+    Class hCls = objc_getClass("TKTSecurityCheckHandler");
+    SEL didPass = sel_registerName("didPassChecks");
+    if (hCls && class_getInstanceMethod(hCls, didPass)) {
+        IMP orig = NULL;
+        swizzle_method(hCls, didPass, (IMP)hook_transakt_yes, &orig, false);
+        cnt++;
+    }
+    if (cnt > 0) {
+        bool exp = false;
+        if (atomic_compare_exchange_strong(&g_transakt_installed, &exp, true) && g_objc_diag) {
+            core_diag_ring_push(g_objc_diag, "transakt_adapter_installed");
+        }
+    }
+}
+
+static BOOL hook_mp_no0(id self, SEL _cmd) {
+    (void)self;
+    (void)_cmd;
+    return NO;
+}
+
+static BOOL hook_mp_no1(id self, SEL _cmd, id a) {
+    (void)self;
+    (void)_cmd;
+    (void)a;
+    return NO;
+}
+
+static BOOL hook_mp_no2(id self, SEL _cmd, id a, id b) {
+    (void)self;
+    (void)_cmd;
+    (void)a;
+    (void)b;
+    return NO;
+}
+
+static void hook_mp_noop0(id self, SEL _cmd) {
+    (void)self;
+    (void)_cmd;
+}
+
+static void hook_mp_noop2(id self, SEL _cmd, id a, id b) {
+    (void)self;
+    (void)_cmd;
+    (void)a;
+    (void)b;
+}
+
+static BOOL hook_mp_is_jb(id self, SEL _cmd, id cb) {
+    (void)self;
+    (void)_cmd;
+    if (cb) ((void (^)(BOOL))cb)(NO);
+    return NO;
+}
+
+static void hook_mp_determine(id self, SEL _cmd, BOOL rep, id cb) {
+    (void)self;
+    (void)_cmd;
+    (void)rep;
+    if (cb) ((void (^)(BOOL))cb)(NO);
+}
+
+static void try_install_mobileprotect_adapter(void) {
+    if (atomic_load_explicit(&g_mp_installed, memory_order_acquire)) return;
+    Class pi = objc_getClass("DTProtectionItem");
+    if (!pi) return;
+    struct { const char *cls; const char *sel; IMP fn; } items[] = {
+        { "DTProtectionItem", "terminateApp:withReason:", (IMP)hook_mp_noop2 },
+        { "DTProtectionItem", "terminateApp", (IMP)hook_mp_noop0 },
+        { "DTProtectionItem", "shouldBlock", (IMP)hook_mp_no0 },
+        { "DTProtectionItem", "shouldBlockFromCaller:", (IMP)hook_mp_no1 },
+        { "DTJailbreaks", "isJailbroken:", (IMP)hook_mp_is_jb },
+        { "DTJailbreaks", "determineIfJailbrokenAndReportEvents:withCallback:", (IMP)hook_mp_determine },
+        { "DTMobileProtectConfiguration", "shouldBlockDataType:fromCaller:", (IMP)hook_mp_no2 },
+    };
+    int cnt = 0;
+    for (size_t i = 0; i < sizeof(items) / sizeof(items[0]); i++) {
+        Class c = objc_getClass(items[i].cls);
+        SEL s = sel_registerName(items[i].sel);
+        if (c && class_getInstanceMethod(c, s)) {
+            IMP orig = NULL;
+            swizzle_method(c, s, items[i].fn, &orig, false);
+            cnt++;
+        }
+    }
+    if (cnt > 0) {
+        bool exp = false;
+        if (atomic_compare_exchange_strong(&g_mp_installed, &exp, true) && g_objc_diag) {
+            core_diag_ring_push(g_objc_diag, "mp_adapter_installed");
+        }
+    }
+}
+
+void core_objc_try_late_hooks(const char *loaded_path) {
+    static _Atomic uint32_t g_late_scanned_cnt = 0;
+    if (!loaded_path) {
+        uint32_t cnt = _dyld_image_count();
+        if (cnt != 0 && cnt == atomic_load_explicit(&g_late_scanned_cnt, memory_order_relaxed) &&
+            atomic_load_explicit(&g_uikit_url_installed, memory_order_relaxed)) {
+            return;
+        }
+        atomic_store_explicit(&g_late_scanned_cnt, cnt, memory_order_relaxed);
+    }
+    if (!loaded_path ||
+        strstr(loaded_path, "Transakt") != NULL ||
+        strstr(loaded_path, ".app/") != NULL) {
+        try_install_transakt_adapter();
+    }
+    if (!loaded_path ||
+        strstr(loaded_path, "MobileProtect") != NULL ||
+        strstr(loaded_path, ".app/") != NULL) {
+        try_install_mobileprotect_adapter();
+    }
+    bool url_done = atomic_load_explicit(&g_uikit_url_installed, memory_order_relaxed);
+    bool licel_done = atomic_load_explicit(&g_licel_installed, memory_order_relaxed);
+    bool transakt_done = atomic_load_explicit(&g_transakt_installed, memory_order_relaxed);
+    bool mp_done = atomic_load_explicit(&g_mp_installed, memory_order_relaxed);
+    if (url_done && licel_done && transakt_done && mp_done) return;
+
+    Class ui_app = objc_getClass("UIApplication");
+    static _Atomic int s_tries = 0;
+    int tc = atomic_fetch_add(&s_tries, 1);
+    if (!ui_app) {
+        if (tc < 4) {
+            char msg[64];
+            snprintf(msg, sizeof(msg), "no_ui_app try=%d", tc);
+            objc_logf("LATE_TRY", msg);
+        }
+        return;
+    }
+
+    bool expected = false;
+    if (atomic_compare_exchange_strong(&g_uikit_url_installed, &expected, true)) {
+        swizzle_method(ui_app, @selector(canOpenURL:),
+                       (IMP)hook_canOpenURL, (IMP *)&orig_canOpenURL, false);
+        if (g_objc_diag) {
+            core_diag_ring_push(g_objc_diag, "uikit_url_installed");
+        }
+    }
+
+    if (has_licel_runtime(loaded_path)) {
+        bool licel_exp = false;
+        if (atomic_compare_exchange_strong(&g_licel_installed, &licel_exp, true)) {
+            swizzle_method(ui_app, @selector(setDelegate:),
+                           (IMP)hook_setDelegate, (IMP *)&orig_setDelegate, false);
+            if (g_objc_diag) {
+                core_diag_ring_push(g_objc_diag, "licel_adapter_installed");
+            }
+        }
+    }
+}
+
+void core_objc_install(core_diag_ring_t *diag) {
+    g_objc_diag = diag;
+    swizzle_method([NSFileManager class], @selector(fileExistsAtPath:),
+                   (IMP)hook_fileExistsAtPath, (IMP *)&orig_fileExistsAtPath, false);
+    swizzle_method([NSFileManager class], @selector(fileExistsAtPath:isDirectory:),
+                   (IMP)hook_fileExistsAtPathIsDir, (IMP *)&orig_fileExistsAtPathIsDir, false);
+    swizzle_method([NSFileManager class], @selector(isReadableFileAtPath:),
+                   (IMP)hook_isReadableFileAtPath, (IMP *)&orig_isReadableFileAtPath, false);
+    swizzle_method([NSFileManager class], @selector(isWritableFileAtPath:),
+                   (IMP)hook_isWritableFileAtPath, (IMP *)&orig_isWritableFileAtPath, false);
+    swizzle_method([NSFileManager class], @selector(isExecutableFileAtPath:),
+                   (IMP)hook_isExecutableFileAtPath, (IMP *)&orig_isExecutableFileAtPath, false);
+    swizzle_method([NSFileManager class], @selector(isDeletableFileAtPath:),
+                   (IMP)hook_isDeletableFileAtPath, (IMP *)&orig_isDeletableFileAtPath, false);
+    swizzle_method([NSFileManager class], @selector(attributesOfItemAtPath:error:),
+                   (IMP)hook_attributesOfItemAtPath, (IMP *)&orig_attributesOfItemAtPath, false);
+    swizzle_method([NSFileManager class], @selector(contentsOfDirectoryAtPath:error:),
+                   (IMP)hook_contentsOfDirectoryAtPath, (IMP *)&orig_contentsOfDirectoryAtPath, false);
+    swizzle_method([NSFileManager class], @selector(contentsOfDirectoryAtURL:includingPropertiesForKeys:options:error:),
+                   (IMP)hook_contentsOfDirectoryAtURL, (IMP *)&orig_contentsOfDirectoryAtURL, false);
+    swizzle_method([NSFileManager class], @selector(createFileAtPath:contents:attributes:),
+                   (IMP)hook_createFileAtPath, (IMP *)&orig_createFileAtPath, false);
+    swizzle_method([NSFileManager class], @selector(destinationOfSymbolicLinkAtPath:error:),
+                   (IMP)hook_destinationOfSymbolicLinkAtPath, (IMP *)&orig_destinationOfSymbolicLinkAtPath, false);
+
+    swizzle_method([NSURL class], @selector(checkResourceIsReachableAndReturnError:),
+                   (IMP)hook_urlCheckReachable, (IMP *)&orig_urlCheckReachable, false);
+    swizzle_method([NSURL class], @selector(getResourceValue:forKey:error:),
+                   (IMP)hook_urlGetResourceValue, (IMP *)&orig_urlGetResourceValue, false);
+    swizzle_method([NSURL class], @selector(URLByResolvingSymlinksInPath),
+                   (IMP)hook_urlResolvingSymlinks, (IMP *)&orig_urlResolvingSymlinks, false);
+    swizzle_method([NSURL class], @selector(filePathURL),
+                   (IMP)hook_urlFilePathURL, (IMP *)&orig_urlFilePathURL, false);
+    swizzle_method([NSURL class], @selector(fileReferenceURL),
+                   (IMP)hook_urlFileReferenceURL, (IMP *)&orig_urlFileReferenceURL, false);
+    swizzle_method([NSString class], @selector(stringByResolvingSymlinksInPath),
+                   (IMP)hook_strResolvingSymlinks, (IMP *)&orig_strResolvingSymlinks, false);
+    swizzle_method([NSString class], @selector(writeToFile:atomically:encoding:error:),
+                   (IMP)hook_strWriteToFile, (IMP *)&orig_strWriteToFile, false);
+    swizzle_method([NSData class], @selector(writeToFile:atomically:),
+                   (IMP)hook_dataWriteToFileAtom, (IMP *)&orig_dataWriteToFileAtom, false);
+    swizzle_method([NSData class], @selector(writeToFile:options:error:),
+                   (IMP)hook_dataWriteToFileOpts, (IMP *)&orig_dataWriteToFileOpts, false);
+    swizzle_method([NSProcessInfo class], @selector(environment),
+                   (IMP)hook_procEnvironment, (IMP *)&orig_procEnvironment, false);
+
+    swizzle_method([NSBundle class], @selector(allBundles),
+                   (IMP)hook_allBundles, (IMP *)&orig_allBundles, true);
+    swizzle_method([NSBundle class], @selector(allFrameworks),
+                   (IMP)hook_allFrameworks, (IMP *)&orig_allFrameworks, true);
+    swizzle_method([NSBundle class], @selector(bundleWithPath:),
+                   (IMP)hook_bundleWithPath, (IMP *)&orig_bundleWithPath, true);
+    swizzle_method([NSBundle class], @selector(bundleWithURL:),
+                   (IMP)hook_bundleWithURL, (IMP *)&orig_bundleWithURL, true);
+    swizzle_method([NSBundle class], @selector(bundleWithIdentifier:),
+                   (IMP)hook_bundleWithIdentifier, (IMP *)&orig_bundleWithIdentifier, true);
+    swizzle_method([NSBundle class], @selector(bundleForClass:),
+                   (IMP)hook_bundleForClass, (IMP *)&orig_bundleForClass, true);
+    swizzle_method([NSBundle class], @selector(objectForInfoDictionaryKey:),
+                   (IMP)hook_objectForInfoKey, (IMP *)&orig_objectForInfoKey, false);
+
+    core_objc_try_late_hooks(NULL);
+    if (g_objc_diag) {
+        core_diag_ring_push(g_objc_diag, "objc_stealth_installed");
+    }
+}

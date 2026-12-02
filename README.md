@@ -1,183 +1,191 @@
-# Antumbra — hardened fork of Shadow (iOS 15–18)
+# Antumbra 5.0 — CoreNext Stealth-Shim (iOS 15–18)
+
+<p align="center">
+  <strong>Universal Stealth Jailbreak-Detection Bypass for Rootless Dopamine</strong><br>
+  <em>Zero HookKit / ElleKit / Substrate footprint inside protected target apps</em>
+</p>
+
+<p align="center">
+  <img alt="Platform" src="https://img.shields.io/badge/iOS-15.0%20--%2018.6.2-0A84FF?style=flat-square">
+  <img alt="Jailbreak" src="https://img.shields.io/badge/Dopamine-3.x%20Rootless-5E5CE6?style=flat-square">
+  <img alt="Package" src="https://img.shields.io/badge/Package-me.fedorovskyi.antumbra%205.0.0-30D158?style=flat-square">
+  <img alt="Suite" src="https://img.shields.io/badge/Verified%20Suite-14%2F14%20%7C%2068%2F69%20Apps-FF9F0A?style=flat-square">
+  <img alt="License" src="https://img.shields.io/badge/License-BSD--3--Clause%20%2B%20MIT-8E8E93?style=flat-square">
+</p>
 
 **[English](#english) · [Русский](#русский)**
+
+> **Legacy 4.x (Shadow fork)**: The original Shadow-based codebase (`4.1.1`) remains archived on the [`v4-shadow`](https://github.com/HFedorovskyi/antumbra/tree/v4-shadow) branch and [`v4.1.1`](https://github.com/HFedorovskyi/antumbra/releases/tag/v4.1.1) tag.
 
 ---
 
 ## English
 
-Antumbra is a fork of [Shadow](https://github.com/jjolano/shadow) © 2023 jjolano
-(BSD-3-Clause): a jailbreak detection bypass hardened for iOS 15–18 and rootless
-Dopamine, with its own **English / Russian** pane language switch. Ships as
-`me.fedorovskyi.antumbra` (`4.1.1`).
+**Antumbra 5.0** replaces traditional tweak-injector hooking (`TweakLoader` / `ElleKit` / `HookKit`) with an in-`dyld` **Stealth-Shim + `CoreNext` engine** designed for apps that actively scan loaded Mach-O images, VM regions, `dlsym` pointers, and direct `svc #0x80` syscalls.
 
-Not affiliated with, sponsored by or endorsed by the original author. Internal
-core names and the prefs domain are kept so existing installations and settings
-keep working. Licensed BSD-3-Clause, see [LICENSE](LICENSE) and
-[NOTICE](NOTICE).
+Instead of injecting visible Substrate tweaks into hardened targets, a lightweight shim in Dopamine's `systemhook.dylib` intercepts `dyld` vtable routines early, clears injection environment variables, skips `TweakLoader`, maps `CoreNext.dylib` privately, and conceals both binaries from `dyld`, `dladdr`, `task_info(TASK_DYLD_INFO)`, `dlsym`, and `vm_region` walks.
 
-### What this fork adds
+### Architecture
 
-* English/Russian pane switch, English by default.
-* Extra adapters for third-party detection SDKs and a shared filesystem/system
-  query layer for iOS 18.
-* Root-side `shdwbl` daemon and CLI: per-app opt-out, package snapshots and
-  rollback.
-* Rootless build: thin arm64 payload with an arm64e preference bundle.
+```mermaid
+flowchart LR
+    A["Launch target process"] --> B["systemhook Stealth-Shim<br/>(corenext_targets.txt check)"]
+    B -- "JB tools / !excluded" --> C["Stock TweakLoader"]
+    B -- "Matched user app" --> D["Load CoreNext.dylib & skip TweakLoader"]
+    D --> E["dyld / VM / Pointer Stealth<br/>(_dyld_*, all_image_infos, dladdr, vm_region*)"]
+    D --> F["Universal FS / Runtime Hooks<br/>(stat/access/lstat/open/sysctl/NSFM/canOpenURL)"]
+    D --> G["SVC + DSC + HW-BP Engine<br/>(inline svc #0x80, auto-skip CRC/obfuscated, HW breakpoints)"]
+```
 
-### Install
+### What Antumbra 5.0 Adds
 
-Grab the `.deb` from [Releases](https://github.com/HFedorovskyi/antumbra/releases)
-and install it with Sileo/Zebra/Filza or `dpkg -i`. Needs `AltList` + `libSandy`
-(opa334) and `HookKit >= 3.0.4` (jjolano); `Injection Foundation` (PoomSmart) is
-recommended.
+* **Stealth Injection (`systemhook-shim/`)**
+  * Early `dyld4` vtable shimming (`_dyld_image_count`, `_dyld_get_image_header`, `_dyld_get_image_vmaddr_slide`, `_dyld_get_image_name`, `dladdr`, `dlsym`) with $O(1)$ visible-index cache.
+  * Strips `DYLD_INSERT_LIBRARIES`, `DISABLE_TWEAKS`, `_SafeMode`, `_MSSafeMode` and leaves `TweakLoader.dylib` unloaded inside matched targets.
+  * Built-in protection for jailbreak tools (`Dopamine`, `Sileo`, `Zebra`, `Filza`, `NewTerm`, `TrollStore`, `Geranium`) plus `!pattern` exclusions.
+* **CoreNext Universal Bypass Engine (`corenext/`)**
+  * **Filesystem & Environment Stealth**: Canonical path normalization resolving `/private/preboot`, symlinks, and `..` traversals across libc, `syscall`, `__mac_syscall`, `NSFileManager`, `NSURL`, `NSString`/`NSData`, `UIApplication canOpenURL:`, `fork`, `ptrace`, `csops`, `sysctl`/`sysctlbyname`, `statfs`/`getfsstat`/`getmntinfo`.
+  * **Memory & Pointer Stealth**: Filters `CoreNext.dylib`, `systemhook.dylib`, and unowned executable regions out of `vm_region_64`, `vm_region_recurse_64`, `mach_vm_region`, `mach_vm_region_recurse`, `task_info(TASK_DYLD_INFO)`, and `dlsym`/`dladdr` lookups while leaving `dyld_shared_cache` intact.
+  * **Direct Syscall & Integrity-Safe Execution**:
+    * Intercepts direct `svc #0x80` syscalls and indirect DSC syscall pointers (`__DATA` slot redirection).
+    * **Auto-detects CRC/obfuscated SVC binaries** (`svc #0`, `mov x16, xN`, CFF branches, stack-saved `x16` — e.g. `AkamaiBMP`/`AkamaiBAP`, `HceSdk`, `Amazon`) and skips `__TEXT` patching automatically to prevent integrity crashes.
+    * **Multi-slot ARM64 Hardware Breakpoint Engine** (`Oz`/`Licel` `ios_runtime`) to intercept syscalls inside self-checksumming SDKs with zero code bytes modified.
+  * **SDK Adapters**: `PureLiveSDK` / `FaceTecSDK`, `TransaktSDK` (Netcetera), `MobileProtect` (PayPal), `OZLivenessSDK`, and `Licel` (`ios_runtime`).
 
-* From upstream `me.jjolano.shadow` Antumbra installs directly: the package
-  declares `Provides`/`Replaces`/`Conflicts` and replaces it without `--force`.
-* From the previous fork `me.fedorovskyi.shadow` (4.0.39~hf1 and older), remove
-  the old package first: `dpkg -r me.fedorovskyi.shadow`, then install
-  `me.fedorovskyi.antumbra`. The old package's own conflict against the shared
-  `Provides` makes a plain `dpkg -i` over it fail.
-* Settings and exception lists are kept; the prefs domain is unchanged. If
-  `dpkg -l` shows `rc  me.fedorovskyi.shadow` or `ic  me.jjolano.shadow`,
-  clear the record with `dpkg -P <name>`.
+### Verified Coverage (iPhone 11, iOS 18.6.2, Dopamine 3.0.13)
 
-### Use
+* **Primary Hardened Benchmark (`14 / 14` passing — `alive=True`, active UI, zero crashes)**:
+  `Wise`, `Binance`, `PayPal`, `Kaspi.kz`, `bcc.kz`, `S-ID-Check`, `ZEN.COM`, `monobank`, `Дія`, `TF Bank`, `bonify`, `Profee`, `Дурак`, `Revolut`.
+* **Extended Real-World App Sweep (`68 / 69` installed user apps — `98.6%`)**:
+  Passes banking, 2FA, retail, crypto, transport, and social apps including `Sparkasse` *(under Dopamine `ProcessBlacklist`)*, `BA-mobil`, `Pokémon TCGP`, `Uber`, `McDonald's` (Global & DE), `Amazon`, `Temu`, `Post & DHL`, `OLX.kz`, `Авито`, `Zoom`, `Authy`, `Google Authenticator`, `Signal`, `Outlook`, `Mein O₂`, `Rheinbahn`, `Free2move`, `Netto plus`, `Getcontact`, `Telegram`, `GitHub`, `Stepik`, `TradingView`, `hh работа`, `YouTube`, `ChatGPT`, `Claude`, `Gemini`, `Grok`, `Microsoft Excel/Word/OneDrive`, `Dropbox`, `MEGA`, `IKEA`, `Facebook`.
+* **Known Remaining Gap (`1 / 69`)**:
+  `S-pushTAN` (`Promon SHIELD` / `pushTanAppx`), which reads `dyld_shared_cache_arm64e*` from disk via an obfuscated gadget in `__TEXT,__const` and exits even on bare Dopamine without tweak injection.
 
-Settings → Antumbra. Global switches and per-app settings; the pane language is
-switched there as well (English by default). `shdw -d` keeps the app ruleset in
-sync.
+### Install (Rootless Dopamine)
 
-### Compatibility
+1. Download `me.fedorovskyi.antumbra_5.0.0_iphoneos-arm64.deb` from [Releases](https://github.com/HFedorovskyi/antumbra/releases).
+2. Install via **Sileo**, **Zebra**, **Filza**, or SSH:
+   ```sh
+   dpkg -i me.fedorovskyi.antumbra_5.0.0_iphoneos-arm64.deb
+   ```
+3. On install, `postinst`:
+   * Backs up `/var/jb/basebin/systemhook.dylib` to `/var/jb/basebin/systemhook.dylib.orig` (if not already backed up).
+   * Installs `CoreNext.dylib`, `antumbra-systemhook.dylib` → `systemhook.dylib`, and adds both to `jbctl trustcache`.
+   * Creates `/var/jb/basebin/corenext_targets.txt` (if absent) targeting all user apps under `/var/containers/Bundle/Application/` while excluding `!/PlugIns/`.
+4. On removal (`dpkg -r me.fedorovskyi.antumbra`), `prerm` automatically restores `systemhook.dylib.orig` → `systemhook.dylib`.
 
-| Lane | Package | iOS | Tested |
-| --- | --- | --- | --- |
-| Rootless | `iphoneos-arm64` | **15.0 – 18.x** | 18.6.2, Dopamine 3 |
-| Rootful modern | `iphoneos-arm` | 14.0 – 18.x | not tested |
-| RootHide | `iphoneos-arm64e` | 15.0 – 17.x | not tested |
-| Rootful legacy | `iphoneos-arm` (`me.fedorovskyi.antumbra.legacy`) | 9.0 – 13.x | not tested |
+> [!NOTE]
+> Reboot/userspace-reboot is not required for newly launched apps once `systemhook.dylib` is updated, though killing already-running target apps ensures they launch under the new shim. If an app runs **Promon SHIELD** (e.g. `Sparkasse`), keep it in Dopamine's `ProcessBlacklist` (`/var/jb/basebin/config.plist`) or add `!/AppName.app/` to `/var/jb/basebin/corenext_targets.txt`.
 
-Ranges come from the control files. Only the rootless lane is tested on a
-device, on iOS 18.6.2 (Dopamine 3): pane, watcher, blacklistd, injection into
-third-party apps. The other lanes are built in CI but untested on devices; an
-open-ended range does not promise support for future iOS releases.
+### Configuration (`/var/jb/basebin/corenext_targets.txt`)
 
-### Troubleshooting
+One substring match per line (`#` for comments, `!` prefix to exclude):
 
-* Disable other tweaks per-app (Choicy).
-* Downgrade the app; don't stack multiple bypass tweaks.
-* Rootless/semi-untethered: test in stock jailed state to isolate.
+```text
+/var/containers/Bundle/Application/
+!/PlugIns/
+# Example per-app opt-out:
+# !/BankingWhiteLabel.app/
+```
 
 ### Building
 
-Requires [Theos](https://theos.dev) and the `modern21` toolchain for the arm64e
-preference bundle:
+Requires macOS (Xcode iOS SDK) or an iOS jailbroken device with `clang`, `ldid`, and `dpkg-deb` (or Theos on Linux):
 
 ```sh
-MODERN_TOOLCHAIN=/opt/theos/toolchain/modern21/linux/iphone \
-    /opt/theos/bin/setup-modern-toolchain.sh /usr/bin/clang-21
-.github/scripts/build-deps.sh rootless
-./build.sh rootless
-```
+# Pure-C unit tests (host or device)
+make test
 
-Lanes: `rootful-legacy`, `rootful-modern`, `rootless`, `roothide`. See
-`build-support/lanes.sh` for the matrix. Tests: `make -C tests test`
-([details](tests/README.md)).
+# Build CoreNext.dylib (arm64), antumbra-systemhook.dylib (arm64 + arm64e), and .deb
+make deb
+```
 
 ### Legal
 
-Upstream code: Copyright (c) 2023, jjolano, BSD 3-Clause. Fork modifications:
-Copyright (c) 2026, HRYHORII FEDOROVSKYI, same license. See [LICENSE](LICENSE)
-and [NOTICE](NOTICE); the notice, conditions and disclaimer are also shipped
-inside every package.
+* `corenext/` and Antumbra packaging/modifications: Copyright (c) 2026 **HRYHORII FEDOROVSKYI** — BSD 3-Clause ([LICENSE](LICENSE), [NOTICE](NOTICE)).
+* `systemhook-shim/` and Dopamine `libjailbreak`/`litehook` dependencies: Copyright (c) 2023–2024 **Lars Fröder (opa334)** — MIT License ([NOTICE](NOTICE)).
+* Ancestral `4.x` releases derive from [Shadow](https://github.com/jjolano/shadow) © 2023 **jjolano** (BSD 3-Clause).
 
 ---
 
 ## Русский
 
-Antumbra — форк [Shadow](https://github.com/jjolano/shadow) © 2023 jjolano
-(BSD-3-Clause): обход детекта джейлбрейка, усиленный под iOS 15–18 и rootless
-Dopamine, с отдельным переключателем языка панели **English / Русский**.
-Ставится как `me.fedorovskyi.antumbra` (версия `4.1.1`).
+**Antumbra 5.0** заменяет классический инжект через `TweakLoader` / `ElleKit` / `HookKit` на связку **Stealth-Shim внутри `systemhook.dylib` + движок `CoreNext.dylib`**. Это решение создано для приложений, которые проверяют список загруженных Mach-O образов, регионы виртуальной памяти, адреса `dlsym` и прямые `svc #0x80` сисколлы.
 
-Проект не связан с автором оригинала и не одобрен им. Внутренние имена ядра и
-домен настроек сохранены, чтобы прежние установки и настройки продолжали
-работать. Лицензия — BSD-3-Clause, полные тексты в [LICENSE](LICENSE) и
-[NOTICE](NOTICE).
+Вместо загрузки заметных твиков внутрь защищённых приложений, лёгкий шим в `systemhook.dylib` на раннем этапе перехватывает таблицу `dyld`, очищает переменные среды инжекта, пропускает загрузку `TweakLoader`, подгружает `CoreNext.dylib` и скрывает оба бинарника от `dyld`, `dladdr`, `task_info(TASK_DYLD_INFO)`, `dlsym` и сканеров `vm_region`.
 
-### Что добавлено
+### Архитектура
 
-* Переключатель языка панели: English/Russian, по умолчанию English.
-* Дополнительные adapter'ы для сторонних детекторов и общий слой подмены
-  файловых/системных запросов для iOS 18.
-* Root-side демон `shdwbl` и CLI: per-app opt-out, snapshots и откат обновлений
-  пакета.
-* Сборка rootless: payload — thin arm64, preference bundle — arm64e.
-
-### Установка
-
-Возьми `.deb` из [Releases](https://github.com/HFedorovskyi/antumbra/releases)
-и поставь через Sileo/Zebra/Filza или `dpkg -i`. Нужны `AltList`, `libSandy`
-(opa334) и `HookKit >= 3.0.4` (jjolano); рекомендуется `Injection Foundation`
-(PoomSmart).
-
-* С апстрима `me.jjolano.shadow` Antumbra ставится напрямую: пакет объявляет
-  `Provides`/`Replaces`/`Conflicts` и заменяет его без `--force`.
-* С прошлого форка `me.fedorovskyi.shadow` (4.0.39~hf1 и раньше) сначала удали
-  старый пакет: `dpkg -r me.fedorovskyi.shadow`, затем поставь
-  `me.fedorovskyi.antumbra`. Старый пакет сам конфликтует с общим `Provides`,
-  поэтому `dpkg -i` поверх него откажется.
-* Настройки и списки исключений сохраняются: домен prefs не меняется. Если
-  `dpkg -l` показывает `rc  me.fedorovskyi.shadow` или `ic  me.jjolano.shadow`,
-  запись убирается командой `dpkg -P <имя>`.
-
-### Использование
-
-Настройки → Antumbra. Глобальные переключатели и настройки по приложениям; язык
-панели переключается там же (English по умолчанию). `shdw -d` синхронизирует
-ruleset приложений.
-
-### Совместимость
-
-| Лейн | Пакет | iOS | Проверено |
-| --- | --- | --- | --- |
-| Rootless | `iphoneos-arm64` | **15.0 – 18.x** | 18.6.2, Dopamine 3 |
-| Rootful modern | `iphoneos-arm` | 14.0 – 18.x | не проверялся |
-| RootHide | `iphoneos-arm64e` | 15.0 – 17.x | не проверялся |
-| Rootful legacy | `iphoneos-arm` (`me.fedorovskyi.antumbra.legacy`) | 9.0 – 13.x | не проверялся |
-
-Диапазоны взяты из control-файлов. На устройстве проверен только rootless-лейн
-на iOS 18.6.2 (Dopamine 3): панель, watcher, blacklistd, инъекция в сторонние
-приложения. Остальные лейны собираются в CI, но не проверялись на живых
-устройствах; открытый диапазон не обещает совместимость с будущими релизами
-iOS.
-
-### Если что-то не работает
-
-* Отключи другие твики для конкретного приложения (Choicy).
-* Откати версию приложения; не ставь несколько bypass-твиков сразу.
-* Rootless/semi-untethered: проверяй в обычном (неджейлбрейкнутом) состоянии,
-  чтобы отделить проблему от самого джейлбрейка.
-
-### Сборка
-
-Нужны [Theos](https://theos.dev) и тулчейн `modern21` для arm64e preference
-bundle:
-
-```sh
-MODERN_TOOLCHAIN=/opt/theos/toolchain/modern21/linux/iphone \
-    /opt/theos/bin/setup-modern-toolchain.sh /usr/bin/clang-21
-.github/scripts/build-deps.sh rootless
-./build.sh rootless
+```mermaid
+flowchart LR
+    A["Запуск приложения"] --> B["systemhook Stealth-Shim<br/>(проверка corenext_targets.txt)"]
+    B -- "JB-утилиты / !исключения" --> C["Штатный TweakLoader"]
+    B -- "Целевое приложение" --> D["Загрузка CoreNext.dylib без TweakLoader"]
+    D --> E["dyld / VM / Pointer Stealth<br/>(_dyld_*, all_image_infos, dladdr, vm_region*)"]
+    D --> F["Универсальные FS / Runtime хуки<br/>(stat/access/lstat/open/sysctl/NSFM/canOpenURL)"]
+    D --> G["SVC + DSC + HW-BP движок<br/>(инлайн svc #0x80, авто-скип CRC/обфускации, HW брейкпоинты)"]
 ```
 
-Лейны: `rootful-legacy`, `rootful-modern`, `rootless`, `roothide`; матрица — в
-`build-support/lanes.sh`. Тесты: `make -C tests test`
-([подробности](tests/README.md)).
+### Основные возможности Antumbra 5.0
 
-### Лицензия
+* **Стелс-инжект (`systemhook-shim/`)**
+  * Перехват рутин `dyld4` (`_dyld_image_count`, `_dyld_get_image_header`, `_dyld_get_image_vmaddr_slide`, `_dyld_get_image_name`, `dladdr`, `dlsym`) с $O(1)$-кэшем видимых индексов.
+  * Очищает `DYLD_INSERT_LIBRARIES`, `DISABLE_TWEAKS`, `_SafeMode`, `_MSSafeMode` и не загружает `TweakLoader.dylib` в целевой процесс.
+  * Встроенная защита от срабатывания в JB-утилитах (`Dopamine`, `Sileo`, `Zebra`, `Filza`, `NewTerm`, `TrollStore`, `Geranium`) и поддержка `!исключений`.
+* **Универсальное ядро обхода (`corenext/`)**
+  * **Файловая система и окружение**: канонизация путей (`/private/preboot`, симлинки, `..`), фильтрация в libc, `syscall`, `__mac_syscall`, `NSFileManager`, `NSURL`, `NSString`/`NSData`, `UIApplication canOpenURL:`, `fork`, `ptrace`, `csops`, `sysctl`/`sysctlbyname`, `statfs`/`getfsstat`/`getmntinfo`.
+  * **Память и стелс указателей**: сокрытие `CoreNext.dylib`, `systemhook.dylib` и не-Mach-O исполняемых страниц в `vm_region_64`, `vm_region_recurse_64`, `mach_vm_region*`, `task_info(TASK_DYLD_INFO)` и `dlsym`/`dladdr` без поломки системных библиотек `dyld_shared_cache`.
+  * **Прямые сисколлы и защита целостности**:
+    * Перехват прямых `svc #0x80` и косвенных DSC-слотов в `__DATA`.
+    * **Автодетект обфусцированных/CRC-защищённых SVC-бинарников** (`svc #0`, динамический `mov x16, xN`, прыжки CFF перед `svc`, стековый `x16` — `AkamaiBMP`/`AkamaiBAP`, `HceSdk`, `Amazon`) — пропускает инлайн-патчинг `__TEXT`, чтобы не триггерить самопроверку целостности.
+    * **Многослотовый движок ARM64 Hardware Breakpoints** (`Oz`/`Licel` `ios_runtime`) для перехвата сисколлов без изменения ни одного байта кода SDK.
+  * **Адаптеры SDK**: `PureLiveSDK` / `FaceTecSDK`, `TransaktSDK`, `MobileProtect`, `OZLivenessSDK`, `Licel` (`ios_runtime`).
 
-Код апстрима: Copyright (c) 2023, jjolano, BSD 3-Clause. Изменения форка:
-Copyright (c) 2026, HRYHORII FEDOROVSKYI, та же лицензия. См. [LICENSE](LICENSE)
-и [NOTICE](NOTICE); текст лицензии, условия и отказ от гарантий также лежат
-внутри каждого пакета.
+### Проверенное покрытие (iPhone 11, iOS 18.6.2, Dopamine 3.0.13)
+
+* **Основной бенчмарк (`14 / 14` — `alive=True`, живой UI, без крашей)**:
+  `Wise`, `Binance`, `PayPal`, `Kaspi.kz`, `bcc.kz`, `S-ID-Check`, `ZEN.COM`, `monobank`, `Дія`, `TF Bank`, `bonify`, `Profee`, `Дурак`, `Revolut`.
+* **Расширенный прогон установленных приложений (`68 / 69` пользовательских приложений — `98.6%`)**:
+  Работают банки, 2FA, ритейл, крипто, транспорт и соцсети: `Sparkasse` *(под `ProcessBlacklist` Dopamine)*, `BA-mobil`, `Pokémon TCGP`, `Uber`, `McDonald's` (Global и DE), `Amazon`, `Temu`, `Post & DHL`, `OLX.kz`, `Авито`, `Zoom`, `Authy`, `Google Authenticator`, `Signal`, `Outlook`, `Mein O₂`, `Rheinbahn`, `Free2move`, `Netto plus`, `Getcontact`, `Telegram`, `GitHub`, `Stepik`, `TradingView`, `hh работа`, `YouTube`, `ChatGPT`, `Claude`, `Gemini`, `Grok`, `Excel/Word/OneDrive`, `Dropbox`, `MEGA`, `IKEA`, `Facebook` и др.
+* **Известное ограничение (`1 / 69`)**:
+  `S-pushTAN` (`Promon SHIELD` / `pushTanAppx`), который читает `dyld_shared_cache_arm64e*` напрямую с диска через скрытый гаджет в `__TEXT,__const` и завершается даже на голом Dopamine без инжекта твиков.
+
+### Установка (Rootless Dopamine)
+
+1. Скачай `me.fedorovskyi.antumbra_5.0.0_iphoneos-arm64.deb` со страницы [Releases](https://github.com/HFedorovskyi/antumbra/releases).
+2. Установи через **Sileo**, **Zebra**, **Filza** или по SSH:
+   ```sh
+   dpkg -i me.fedorovskyi.antumbra_5.0.0_iphoneos-arm64.deb
+   ```
+3. Скрипт `postinst`:
+   * Сохраняет резервную копию `/var/jb/basebin/systemhook.dylib` → `systemhook.dylib.orig` (если бэкапа ещё нет).
+   * Устанавливает `CoreNext.dylib`, заменяет `systemhook.dylib` на шим и добавляет оба файла в `jbctl trustcache`.
+   * Создаёт `/var/jb/basebin/corenext_targets.txt` (если файла нет) со включением всех пользовательских приложений `/var/containers/Bundle/Application/` и исключением `!/PlugIns/`.
+4. При удалении пакета (`dpkg -r me.fedorovskyi.antumbra`) скрипт `prerm` автоматически восстанавливает оригинальный `systemhook.dylib.orig`.
+
+### Настройка (`/var/jb/basebin/corenext_targets.txt`)
+
+По одной подстроке пути на строку (`#` — комментарий, `!` в начале — исключение):
+
+```text
+/var/containers/Bundle/Application/
+!/PlugIns/
+# Пример исключения конкретного приложения:
+# !/BankingWhiteLabel.app/
+```
+
+### Сборка из исходников
+
+```sh
+# Юнит-тесты CoreNext (на хосте или устройстве)
+make test
+
+# Сборка CoreNext.dylib (arm64), antumbra-systemhook.dylib (arm64 + arm64e) и .deb
+make deb
+```
+
+### Лицензия и атрибуция
+
+* `corenext/` и пакетная обвязка Antumbra: Copyright (c) 2026 **HRYHORII FEDOROVSKYI** — BSD 3-Clause ([LICENSE](LICENSE), [NOTICE](NOTICE)).
+* `systemhook-shim/` и зависимости из Dopamine (`libjailbreak`, `litehook`, заголовки): Copyright (c) 2023–2024 **Lars Fröder (opa334)** — MIT License ([NOTICE](NOTICE)).
+* Прошлые релизы ветки `4.x` основаны на [Shadow](https://github.com/jjolano/shadow) © 2023 **jjolano** (BSD 3-Clause).

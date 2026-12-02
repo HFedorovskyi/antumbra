@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+VERSION=${1:-5.0.0}
+CORENEXT_DYLIB=${CORENEXT_DYLIB:-$ROOT/corenext/build/CoreNext.dylib}
+SHIM_DYLIB=${SHIM_DYLIB:-$ROOT/systemhook-shim/build/antumbra-systemhook.dylib}
+OUT_DIR=${OUT_DIR:-$ROOT/dist}
+
+[ -f "$CORENEXT_DYLIB" ] || { echo "missing CoreNext.dylib: $CORENEXT_DYLIB" >&2; exit 1; }
+[ -f "$SHIM_DYLIB" ] || { echo "missing antumbra-systemhook.dylib: $SHIM_DYLIB" >&2; exit 1; }
+
+STAGE=$(mktemp -d "${TMPDIR:-/tmp}/antumbra-deb.XXXXXX")
+chmod 755 "$STAGE"
+trap 'rm -rf "$STAGE"' EXIT
+
+mkdir -p "$STAGE/DEBIAN" \
+         "$STAGE/var/jb/basebin" \
+         "$STAGE/var/jb/usr/share/doc/me.fedorovskyi.antumbra" \
+         "$OUT_DIR"
+
+sed "s/@VERSION@/$VERSION/g" "$ROOT/packaging/rootless/DEBIAN/control.in" > "$STAGE/DEBIAN/control"
+cp "$ROOT/packaging/rootless/DEBIAN/postinst" "$STAGE/DEBIAN/postinst"
+cp "$ROOT/packaging/rootless/DEBIAN/prerm" "$STAGE/DEBIAN/prerm"
+cp "$ROOT/packaging/rootless/DEBIAN/postrm" "$STAGE/DEBIAN/postrm"
+chmod 755 "$STAGE/DEBIAN/postinst" "$STAGE/DEBIAN/prerm" "$STAGE/DEBIAN/postrm"
+chmod 644 "$STAGE/DEBIAN/control"
+
+cp "$CORENEXT_DYLIB" "$STAGE/var/jb/basebin/CoreNext.dylib"
+cp "$SHIM_DYLIB" "$STAGE/var/jb/basebin/antumbra-systemhook.dylib"
+cp "$ROOT/packaging/rootless/antumbra_targets.default.txt" "$STAGE/var/jb/basebin/antumbra_targets.default.txt"
+chmod 755 "$STAGE/var/jb/basebin/CoreNext.dylib" "$STAGE/var/jb/basebin/antumbra-systemhook.dylib"
+chmod 644 "$STAGE/var/jb/basebin/antumbra_targets.default.txt"
+
+{ cat "$ROOT/LICENSE"; printf '\n'; cat "$ROOT/NOTICE"; } > "$STAGE/var/jb/usr/share/doc/me.fedorovskyi.antumbra/copyright"
+chmod 644 "$STAGE/var/jb/usr/share/doc/me.fedorovskyi.antumbra/copyright"
+
+DEB_PATH="$OUT_DIR/me.fedorovskyi.antumbra_${VERSION}_iphoneos-arm64.deb"
+if dpkg-deb --help 2>/dev/null | grep -q -- '--root-owner-group'; then
+    dpkg-deb --root-owner-group -Zxz -b "$STAGE" "$DEB_PATH"
+else
+    dpkg-deb -Zxz -b "$STAGE" "$DEB_PATH"
+fi
+
+dpkg-deb -I "$DEB_PATH"
+dpkg-deb -c "$DEB_PATH"
+ls -lh "$DEB_PATH"

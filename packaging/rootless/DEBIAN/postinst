@@ -1,0 +1,32 @@
+#!/bin/sh
+set -e
+
+BASEBIN="/var/jb/basebin"
+JBCTL="$BASEBIN/jbctl"
+
+if [ -f "$BASEBIN/systemhook.dylib" ] && [ ! -f "$BASEBIN/systemhook.dylib.orig" ]; then
+    cp -p "$BASEBIN/systemhook.dylib" "$BASEBIN/systemhook.dylib.orig"
+fi
+
+if [ -x "$JBCTL" ]; then
+    "$JBCTL" trustcache add "$BASEBIN/CoreNext.dylib" >/dev/null 2>&1 || true
+fi
+
+if [ -f "$BASEBIN/antumbra-systemhook.dylib" ]; then
+    cp -p "$BASEBIN/antumbra-systemhook.dylib" "$BASEBIN/systemhook.dylib.new"
+    chmod 755 "$BASEBIN/systemhook.dylib.new"
+    if [ -x "$JBCTL" ]; then
+        "$JBCTL" trustcache add "$BASEBIN/systemhook.dylib.new" >/dev/null 2>&1 || true
+    fi
+    mv -f "$BASEBIN/systemhook.dylib.new" "$BASEBIN/systemhook.dylib"
+    if [ -x "$JBCTL" ]; then
+        "$JBCTL" trustcache add "$BASEBIN/systemhook.dylib" >/dev/null 2>&1 || true
+    fi
+fi
+
+if [ ! -f "$BASEBIN/corenext_targets.txt" ] && [ -f "$BASEBIN/antumbra_targets.default.txt" ]; then
+    cp -p "$BASEBIN/antumbra_targets.default.txt" "$BASEBIN/corenext_targets.txt"
+    chmod 644 "$BASEBIN/corenext_targets.txt"
+fi
+
+exit 0

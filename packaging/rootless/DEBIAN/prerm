@@ -1,0 +1,20 @@
+#!/bin/sh
+set -e
+
+BASEBIN="/var/jb/basebin"
+JBCTL="$BASEBIN/jbctl"
+
+case "$1" in
+    remove|purge)
+        if [ -f "$BASEBIN/systemhook.dylib.orig" ]; then
+            cp -p "$BASEBIN/systemhook.dylib.orig" "$BASEBIN/systemhook.dylib.rest"
+            chmod 755 "$BASEBIN/systemhook.dylib.rest"
+            mv -f "$BASEBIN/systemhook.dylib.rest" "$BASEBIN/systemhook.dylib"
+            if [ -x "$JBCTL" ]; then
+                "$JBCTL" trustcache add "$BASEBIN/systemhook.dylib" >/dev/null 2>&1 || true
+            fi
+        fi
+        ;;
+esac
+
+exit 0

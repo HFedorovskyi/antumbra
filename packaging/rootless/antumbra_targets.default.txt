@@ -1,0 +1,4 @@
+# Antumbra 5.0 (CoreNext Stealth-Shim) target rules
+# One path substring per line; prefix with ! to exclude.
+/var/containers/Bundle/Application/
+!/PlugIns/

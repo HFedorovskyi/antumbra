@@ -1,0 +1,13 @@
+Package: me.fedorovskyi.antumbra
+Name: Antumbra
+Pre-Depends: dpkg
+Depends: firmware (>= 15.0)
+Provides: me.jjolano.shadow
+Replaces: me.jjolano.shadow, me.jjolano.shadow.beta, me.jjolano.shadow.legacy, me.fedorovskyi.shadow, me.fedorovskyi.shadow.legacy
+Conflicts: me.jjolano.shadow, me.jjolano.shadow.beta, me.jjolano.shadow.legacy, me.fedorovskyi.shadow, me.fedorovskyi.shadow.legacy
+Version: @VERSION@
+Architecture: iphoneos-arm64
+Description: Universal stealth jailbreak-detection bypass powered by CoreNext and Dopamine systemhook Stealth-Shim (iOS 15-18 rootless).
+Maintainer: HRYHORII FEDOROVSKYI <h.fedorovskyi@outlook.com>
+Author: HRYHORII FEDOROVSKYI, opa334 (Dopamine systemhook base)
+Section: System

@@ -1,0 +1,2248 @@
+#import "core_hooks.h"
+#import <Foundation/Foundation.h>
+
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <mach-o/dyld.h>
+#include <mach-o/dyld_images.h>
+#include <mach-o/loader.h>
+#include <mach/mach.h>
+#include <mach/task_info.h>
+#include <mach/vm_region.h>
+#include <objc/runtime.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdatomic.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/mount.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/sysctl.h>
+#include <sys/time.h>
+#include <unistd.h>
+
+#include "../hook/macho_rebind.h"
+#include "../policy/path_norm.h"
+#include "../svc/svc_engine.h"
+#include "core_objc.h"
+
+#define CORE_P_LTRACED 0x00000800
+#define CORE_CS_OPS_STATUS 0
+#define CORE_CS_VALID 0x00000001U
+#define CORE_CS_DEBUGGED 0x10000000U
+#define CORE_PT_DENY_ATTACH 31
+#define CORE_JBSERVER_MAGIC 0x444F50414D494E45ULL
+#define CORE_BOOTSTRAP_NOT_PRIVILEGED 1100
+#define CORE_PROC_PIDTASKALLINFO 2
+#define CORE_PROC_PIDTBSDINFO 3
+#ifndef HOST_PRIV_PORT
+#define HOST_PRIV_PORT 4
+#endif
+#ifndef TASK_BOOTSTRAP_PORT
+#define TASK_BOOTSTRAP_PORT 4
+#endif
+#ifndef TASK_ACCESS_PORT
+#define TASK_ACCESS_PORT 9
+#endif
+#define CORE_XPC_STOCK_JB_ERR 1
+#define CORE_XPC_DEPLATFORM_ERR 154
+
+static core_profile_t g_prof;
+static core_vm_guard_t *g_vmg = NULL;
+static core_sysctl_tracker_t *g_sct = NULL;
+static core_pointer_stealth_t *g_ps = NULL;
+static core_diag_ring_t *g_diag = NULL;
+static uintptr_t g_self_start = 0;
+static uintptr_t g_self_end = 0;
+static uintptr_t g_shim_start = 0;
+static uintptr_t g_shim_end = 0;
+static pthread_mutex_t g_ctl_lock = PTHREAD_MUTEX_INITIALIZER;
+static __thread int g_in_hook = 0;
+
+extern long core_raw_syscall6(uint64_t sysno, uint64_t a0, uint64_t a1,
+                              uint64_t a2, uint64_t a3, uint64_t a4,
+                              uint64_t a5, uint32_t *out_carry);
+
+#define CORE_SYS_access    33ULL
+#define CORE_SYS_readlink  58ULL
+#define CORE_SYS_stat64    338ULL
+#define CORE_SYS_lstat64   340ULL
+
+static int raw_access(const char *path, int mode) {
+    uint32_t carry = 0;
+    long r = core_raw_syscall6(CORE_SYS_access, (uint64_t)(uintptr_t)path, (uint64_t)mode, 0, 0, 0, 0, &carry);
+    if (carry) { errno = (int)r; return -1; }
+    return (int)r;
+}
+
+static int raw_stat(const char *path, struct stat *st) {
+    uint32_t carry = 0;
+    long r = core_raw_syscall6(CORE_SYS_stat64, (uint64_t)(uintptr_t)path, (uint64_t)(uintptr_t)st, 0, 0, 0, 0, &carry);
+    if (carry) { errno = (int)r; return -1; }
+    return (int)r;
+}
+
+static int raw_lstat(const char *path, struct stat *st) {
+    uint32_t carry = 0;
+    long r = core_raw_syscall6(CORE_SYS_lstat64, (uint64_t)(uintptr_t)path, (uint64_t)(uintptr_t)st, 0, 0, 0, 0, &carry);
+    if (carry) { errno = (int)r; return -1; }
+    return (int)r;
+}
+
+static ssize_t raw_readlink(const char *path, char *buf, size_t bufsiz) {
+    uint32_t carry = 0;
+    long r = core_raw_syscall6(CORE_SYS_readlink, (uint64_t)(uintptr_t)path, (uint64_t)(uintptr_t)buf, (uint64_t)bufsiz, 0, 0, 0, &carry);
+    if (carry) { errno = (int)r; return -1; }
+    return (ssize_t)r;
+}
+
+/* Original pointers */
+static int (*orig_access)(const char *, int);
+static int (*orig_stat)(const char *, struct stat *);
+static int (*orig_lstat)(const char *, struct stat *);
+static int (*orig_open)(const char *, int, ...);
+static int (*orig_openat)(int, const char *, int, ...);
+static char *(*orig_realpath)(const char *, char *);
+static int (*orig_getfsstat)(struct statfs *, int, int);
+static int (*orig_getfsstat64)(void *, int, int);
+static int (*orig_getmntinfo)(struct statfs **, int);
+static int (*orig_getmntinfo64)(struct statfs **, int);
+static int (*orig_statfs)(const char *, struct statfs *);
+static int (*orig_statfs64)(const char *, void *);
+static int (*orig_sysctl)(int *, u_int, void *, size_t *, void *, size_t);
+static int (*orig_sysctlbyname)(const char *, void *, size_t *, void *, size_t);
+static kern_return_t (*orig_vm_protect)(vm_map_t, vm_address_t, vm_size_t, boolean_t, vm_prot_t);
+extern kern_return_t mach_vm_region(vm_map_read_t, mach_vm_address_t *, mach_vm_size_t *,
+                                    vm_region_flavor_t, vm_region_info_t,
+                                    mach_msg_type_number_t *, mach_port_t *);
+extern kern_return_t mach_vm_region_recurse(vm_map_read_t, mach_vm_address_t *, mach_vm_size_t *,
+                                            natural_t *, vm_region_recurse_info_t,
+                                            mach_msg_type_number_t *);
+static kern_return_t (*orig_vm_region_64)(vm_map_read_t, vm_address_t *, vm_size_t *,
+                                          vm_region_flavor_t, vm_region_info_t,
+                                          mach_msg_type_number_t *, mach_port_t *);
+static kern_return_t (*orig_vm_region_recurse_64)(vm_map_read_t, vm_address_t *, vm_size_t *,
+                                                  natural_t *, vm_region_recurse_info_t,
+                                                  mach_msg_type_number_t *);
+static kern_return_t (*orig_mach_vm_region)(vm_map_read_t, mach_vm_address_t *, mach_vm_size_t *,
+                                            vm_region_flavor_t, vm_region_info_t,
+                                            mach_msg_type_number_t *, mach_port_t *);
+static kern_return_t (*orig_mach_vm_region_recurse)(vm_map_read_t, mach_vm_address_t *, mach_vm_size_t *,
+                                                    natural_t *, vm_region_recurse_info_t,
+                                                    mach_msg_type_number_t *);
+static int (*orig_mprotect)(void *, size_t, int);
+static void *(*orig_dlsym)(void *, const char *);
+static int (*orig_dladdr)(const void *, Dl_info *);
+static int (*orig_xpc_pipe_routine)(void *, void *, void **);
+static int (*orig_xpc_pipe_routine_with_flags)(void *, void *, void **, uint32_t);
+static uint32_t (*orig_dyld_image_count)(void);
+static const char *(*orig_dyld_get_image_name)(uint32_t);
+static const struct mach_header *(*orig_dyld_get_image_header)(uint32_t);
+static intptr_t (*orig_dyld_get_image_vmaddr_slide)(uint32_t);
+static void (*orig_dyld_register_func_for_add_image)(void (*)(const struct mach_header *, intptr_t));
+static char *(*orig_getenv)(const char *);
+static pid_t (*orig_fork)(void);
+static FILE *(*orig_fopen)(const char *, const char *);
+static void *(*orig_opendir)(const char *);
+static void *(*orig___opendir2)(const char *, int);
+static ssize_t (*orig_readlink)(const char *, char *, size_t);
+static int (*orig_UIApplicationMain)(int, char **, void *, void *);
+static void (*orig_exit)(int);
+static void (*orig__exit)(int);
+static void (*orig_abort)(void);
+static void (*orig_abort_with_payload)(uint32_t, uint64_t, void *, uint32_t, const char *, uint64_t);
+static int (*orig_ptrace)(int, pid_t, char *, int);
+static pid_t (*orig_getppid)(void);
+static int (*orig_csops)(pid_t, unsigned int, void *, size_t);
+static int (*orig_csops_audittoken)(pid_t, unsigned int, void *, size_t, void *);
+static int (*orig_sandbox_check)(pid_t, const char *, int, ...);
+static int (*orig_sandbox_check_by_audit_token)(audit_token_t, const char *, int, ...);
+static int (*orig_bootstrap_look_up)(mach_port_t, const char *, mach_port_t *);
+static int (*orig_bootstrap_look_up2)(mach_port_t, const char *, mach_port_t *, pid_t, uint64_t);
+static int (*orig_bootstrap_look_up3)(mach_port_t, const char *, mach_port_t *, pid_t, const void *, uint64_t);
+static int (*orig_bootstrap_check_in)(mach_port_t, const char *, mach_port_t *);
+static int (*orig_bootstrap_check_in2)(mach_port_t, const char *, mach_port_t *, uint64_t);
+static mach_msg_return_t (*orig_mach_msg)(mach_msg_header_t *, mach_msg_option_t, mach_msg_size_t, mach_msg_size_t, mach_port_name_t, mach_msg_timeout_t, mach_port_name_t);
+static void *(*orig_xpc_connection_create_mach_service)(const char *, void *, uint64_t);
+static void (*orig_xpc_connection_activate)(void *);
+static void (*orig_xpc_connection_resume)(void *);
+static void (*orig_xpc_connection_cancel)(void *);
+static kern_return_t (*orig_task_for_pid)(mach_port_name_t, int, mach_port_name_t *);
+static kern_return_t (*orig_host_get_special_port)(host_priv_t, int, int, mach_port_t *);
+static kern_return_t (*orig_task_get_special_port)(task_inspect_t, int, mach_port_t *);
+static int (*orig_proc_pidinfo)(int, int, uint64_t, void *, int);
+static int (*orig_proc_pidpath)(int, void *, uint32_t);
+static int (*orig_proc_regionfilename)(int, uint64_t, void *, uint32_t);
+static int (*orig_sigaction)(int, const struct sigaction *, struct sigaction *);
+static void (*(*orig_signal)(int, void (*)(int)))(int);
+static int32_t (*orig_SecCodeCheckValidity)(const void *, uint32_t, const void *);
+static int32_t (*orig_SecStaticCodeCheckValidity)(const void *, uint32_t, const void *);
+static int32_t (*orig_SecStaticCodeCheckValidityWithErrors)(const void *, uint32_t, const void *, CFErrorRef *);
+static int32_t (*orig_SecCodeCopyPath)(const void *, uint32_t, CFURLRef *);
+static kern_return_t (*orig_task_info)(task_name_t, task_flavor_t, task_info_t, mach_msg_type_number_t *);
+static kern_return_t (*orig_task_set_exception_ports)(task_t, exception_mask_t, mach_port_t, exception_behavior_t, thread_state_flavor_t);
+static kern_return_t (*orig_task_swap_exception_ports)(task_t, exception_mask_t, mach_port_t, exception_behavior_t, thread_state_flavor_t, exception_mask_array_t, mach_msg_type_number_t *, exception_handler_array_t, exception_behavior_array_t, exception_flavor_array_t);
+static int (*orig___mac_syscall)(const char *, int, void *);
+static int (*orig_faccessat)(int, const char *, int, int);
+static int (*orig_unmount)(const char *, int);
+static long (*orig_pathconf)(const char *, int);
+static int (*orig_utimes)(const char *, const struct timeval *);
+static Class (*orig_objc_getClass)(const char *);
+static Class (*orig_objc_lookUpClass)(const char *);
+static Class (*orig_objc_getMetaClass)(const char *);
+static Class (*orig_NSClassFromString)(NSString *);
+static char g_own_exec_path[1024];
+static char g_own_bundle_path[1024];
+extern void core_next_flush_diag_now(void);
+
+/* Dynamic XPC dictionary helpers resolved via orig_dlsym to keep link footprint minimal */
+static uint64_t (*xpc_dict_get_u64)(void *, const char *);
+static void *(*xpc_dict_create)(const char *const *, const void *const *, size_t);
+static void (*xpc_dict_set_i64)(void *, const char *, int64_t);
+
+static bool is_caller_external(uintptr_t ra) {
+    uintptr_t p = ra & 0x7fffffffffULL;
+    if (g_self_end > g_self_start && p >= g_self_start && p < g_self_end) {
+        return false;
+    }
+    if (g_shim_end > g_shim_start && p >= g_shim_start && p < g_shim_end) {
+        return false;
+    }
+    return true;
+}
+
+static void log_event(const char *tag, const char *detail) {
+    if (!g_diag) return;
+    char line[CORE_DIAG_LINE_MAX];
+    snprintf(line, sizeof(line), "%s %s", tag, detail ? detail : "");
+    core_diag_ring_push(g_diag, line);
+}
+
+static int hook_access(const char *path, int mode) {
+    if (!g_in_hook && path && is_caller_external((uintptr_t)__builtin_return_address(0))) {
+        g_in_hook++;
+        bool blocked = core_path_is_restricted(path);
+        g_in_hook--;
+        if (blocked) {
+            log_event("BLOCK_ACCESS", path);
+            errno = ENOENT;
+            return -1;
+        }
+    }
+    return raw_access(path, mode);
+}
+
+static int hook_stat(const char *path, struct stat *st) {
+    if (!g_in_hook && path && is_caller_external((uintptr_t)__builtin_return_address(0))) {
+        g_in_hook++;
+        bool blocked = core_path_is_restricted(path);
+        g_in_hook--;
+        if (blocked) {
+            log_event("BLOCK_STAT", path);
+            errno = ENOENT;
+            return -1;
+        }
+    }
+    return raw_stat(path, st);
+}
+
+static int hook_lstat(const char *path, struct stat *st) {
+    if (!g_in_hook && path && is_caller_external((uintptr_t)__builtin_return_address(0))) {
+        g_in_hook++;
+        bool blocked = core_path_is_restricted(path);
+        g_in_hook--;
+        if (blocked) {
+            log_event("BLOCK_LSTAT", path);
+            errno = ENOENT;
+            return -1;
+        }
+    }
+    return raw_lstat(path, st);
+}
+
+static int hook_open(const char *path, int oflag, ...) {
+    mode_t mode = 0;
+    if (oflag & O_CREAT) {
+        va_list ap;
+        va_start(ap, oflag);
+        mode = (mode_t)va_arg(ap, int);
+        va_end(ap);
+    }
+    if (!g_in_hook && path && is_caller_external((uintptr_t)__builtin_return_address(0))) {
+        g_in_hook++;
+        bool blocked = core_path_is_restricted(path);
+        g_in_hook--;
+        if (blocked) {
+            log_event("BLOCK_OPEN", path);
+            errno = ENOENT;
+            return -1;
+        }
+    }
+    return (oflag & O_CREAT) ? orig_open(path, oflag, mode) : orig_open(path, oflag);
+}
+
+static int hook_openat(int fd, const char *path, int oflag, ...) {
+    mode_t mode = 0;
+    if (oflag & O_CREAT) {
+        va_list ap;
+        va_start(ap, oflag);
+        mode = (mode_t)va_arg(ap, int);
+        va_end(ap);
+    }
+    if (!g_in_hook && path && is_caller_external((uintptr_t)__builtin_return_address(0))) {
+        g_in_hook++;
+        bool blocked = core_path_is_restricted(path);
+        g_in_hook--;
+        if (blocked) {
+            log_event("BLOCK_OPENAT", path);
+            errno = ENOENT;
+            return -1;
+        }
+    }
+    return (oflag & O_CREAT) ? orig_openat(fd, path, oflag, mode) : orig_openat(fd, path, oflag);
+}
+
+static char *hook_realpath(const char *path, char *resolved) {
+    if (!g_in_hook && path && is_caller_external((uintptr_t)__builtin_return_address(0))) {
+        g_in_hook++;
+        bool blocked = core_path_is_restricted(path);
+        g_in_hook--;
+        if (blocked) {
+            log_event("BLOCK_REALPATH", path);
+            errno = ENOENT;
+            return NULL;
+        }
+    }
+    return orig_realpath(path, resolved);
+}
+
+static int filter_statfs_array(struct statfs *buf, int count) {
+    if (!buf || count <= 0) return count;
+    int kept = 0;
+    for (int i = 0; i < count; i++) {
+        uint32_t fl = buf[i].f_flags;
+        if (core_mount_record_filter(buf[i].f_mntonname, buf[i].f_mntfromname,
+                                     buf[i].f_fstypename, &fl)) {
+            buf[i].f_flags = fl;
+            if (kept != i) {
+                buf[kept] = buf[i];
+            }
+            kept++;
+        }
+    }
+    return kept;
+}
+
+static int hook_getfsstat(struct statfs *buf, int bufsize, int mode) {
+    int n = orig_getfsstat(buf, bufsize, mode);
+    if (n <= 0) return n;
+    if (!buf || bufsize < (int)sizeof(struct statfs)) {
+        struct statfs *tmp = (struct statfs *)calloc((size_t)n, sizeof(struct statfs));
+        if (!tmp) return n;
+        int actual = orig_getfsstat(tmp, n * (int)sizeof(struct statfs), mode);
+        int filt = (actual > 0) ? filter_statfs_array(tmp, actual < n ? actual : n) : n;
+        free(tmp);
+        return filt;
+    }
+    int cap = bufsize / (int)sizeof(struct statfs);
+    return filter_statfs_array(buf, n < cap ? n : cap);
+}
+
+static int hook_getfsstat64(void *buf, int bufsize, int mode) {
+    if (!orig_getfsstat64) return hook_getfsstat((struct statfs *)buf, bufsize, mode);
+    int n = orig_getfsstat64(buf, bufsize, mode);
+    if (n <= 0) return n;
+    if (!buf || bufsize < (int)sizeof(struct statfs)) {
+        struct statfs *tmp = (struct statfs *)calloc((size_t)n, sizeof(struct statfs));
+        if (!tmp) return n;
+        int actual = orig_getfsstat64(tmp, n * (int)sizeof(struct statfs), mode);
+        int filt = (actual > 0) ? filter_statfs_array(tmp, actual < n ? actual : n) : n;
+        free(tmp);
+        return filt;
+    }
+    int cap = bufsize / (int)sizeof(struct statfs);
+    return filter_statfs_array((struct statfs *)buf, n < cap ? n : cap);
+}
+
+static pthread_mutex_t g_mntinfo_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct statfs *g_mntinfo_buf = NULL;
+static int g_mntinfo_cap = 0;
+
+static int filter_getmntinfo_common(int (*orig_fn)(struct statfs **, int),
+                                    struct statfs **mntbufp, int flags) {
+    struct statfs *raw_buf = NULL;
+    int raw_n = orig_fn(&raw_buf, flags);
+    if (raw_n <= 0 || !raw_buf) {
+        if (mntbufp) *mntbufp = raw_buf;
+        return raw_n;
+    }
+    pthread_mutex_lock(&g_mntinfo_lock);
+    if (raw_n > g_mntinfo_cap) {
+        struct statfs *nb = (struct statfs *)realloc(g_mntinfo_buf, (size_t)raw_n * sizeof(struct statfs));
+        if (!nb) {
+            pthread_mutex_unlock(&g_mntinfo_lock);
+            if (mntbufp) *mntbufp = raw_buf;
+            return raw_n;
+        }
+        g_mntinfo_buf = nb;
+        g_mntinfo_cap = raw_n;
+    }
+    memcpy(g_mntinfo_buf, raw_buf, (size_t)raw_n * sizeof(struct statfs));
+    int kept = filter_statfs_array(g_mntinfo_buf, raw_n);
+    if (kept != raw_n) {
+        log_event("BLOCK_GETMNTINFO", "filtered");
+    }
+    if (mntbufp) *mntbufp = g_mntinfo_buf;
+    pthread_mutex_unlock(&g_mntinfo_lock);
+    return kept;
+}
+
+static int hook_getmntinfo(struct statfs **mntbufp, int flags) {
+    return filter_getmntinfo_common(orig_getmntinfo, mntbufp, flags);
+}
+
+static int hook_getmntinfo64(struct statfs **mntbufp, int flags) {
+    return orig_getmntinfo64 ? filter_getmntinfo_common(orig_getmntinfo64, mntbufp, flags)
+                             : hook_getmntinfo(mntbufp, flags);
+}
+
+static int hook_statfs(const char *path, struct statfs *buf) {
+    if (path && core_path_is_restricted(path)) {
+        errno = ENOENT;
+        return -1;
+    }
+    int r = orig_statfs(path, buf);
+    if (r == 0 && buf) {
+        uint32_t fl = buf->f_flags;
+        if (!core_mount_record_filter(buf->f_mntonname, buf->f_mntfromname,
+                                      buf->f_fstypename, &fl)) {
+            errno = ENOENT;
+            return -1;
+        }
+        buf->f_flags = fl;
+    }
+    return r;
+}
+
+static int hook_statfs64(const char *path, void *buf) {
+    if (!orig_statfs64) return hook_statfs(path, (struct statfs *)buf);
+    if (path && core_path_is_restricted(path)) {
+        errno = ENOENT;
+        return -1;
+    }
+    int r = orig_statfs64(path, buf);
+    if (r == 0 && buf) {
+        struct statfs *sb = (struct statfs *)buf;
+        uint32_t fl = sb->f_flags;
+        if (!core_mount_record_filter(sb->f_mntonname, sb->f_mntfromname,
+                                      sb->f_fstypename, &fl)) {
+            errno = ENOENT;
+            return -1;
+        }
+        sb->f_flags = fl;
+    }
+    return r;
+}
+
+static int handle_sysctl_action(core_sysctl_action_t act, void *oldp, size_t *oldlenp, int raw_rc) {
+    if (act == CORE_SYSCTL_DENY_ENOENT) {
+        errno = ENOENT;
+        return -1;
+    }
+    if (act == CORE_SYSCTL_SPOOF_EMPTY_STR) {
+        if (oldlenp) {
+            if (oldp && *oldlenp > 0) ((char *)oldp)[0] = '\0';
+            *oldlenp = 1;
+        }
+        return 0;
+    }
+    if (act == CORE_SYSCTL_SPOOF_ZERO_INT) {
+        if (oldlenp) {
+            if (oldp && *oldlenp >= sizeof(int32_t)) {
+                int32_t z = 0;
+                memcpy(oldp, &z, sizeof(z));
+            }
+            *oldlenp = sizeof(int32_t);
+        }
+        return 0;
+    }
+    if (act == CORE_SYSCTL_SCRUB_P_LTRACED && raw_rc == 0 && oldp && oldlenp &&
+        *oldlenp >= sizeof(struct kinfo_proc)) {
+        struct kinfo_proc *kp = (struct kinfo_proc *)oldp;
+        kp->kp_proc.p_flag &= ~CORE_P_LTRACED;
+    }
+    return raw_rc;
+}
+
+static int hook_sysctl(int *mib, u_int namelen, void *oldp, size_t *oldlenp, void *newp, size_t newlen) {
+    /* Track CTL_UNSPEC (0, 3) name2oid translations before returning to caller. */
+    if (g_prof.sysctl_oid_track && mib && namelen == 2 && mib[0] == 0 && mib[1] == 3 &&
+        newp && newlen > 0 && newlen < 96) {
+        int r = orig_sysctl(mib, namelen, oldp, oldlenp, newp, newlen);
+        if (r == 0 && oldp && oldlenp && *oldlenp >= sizeof(int)) {
+            char namebuf[96];
+            memcpy(namebuf, newp, newlen);
+            namebuf[newlen] = '\0';
+            size_t cnt = *oldlenp / sizeof(int);
+            pthread_mutex_lock(&g_ctl_lock);
+            core_sysctl_record_oid(g_sct, namebuf, (const int *)oldp, cnt);
+            pthread_mutex_unlock(&g_ctl_lock);
+        }
+        return r;
+    }
+
+    core_sysctl_action_t act = CORE_SYSCTL_ALLOW;
+    if (mib && g_sct) {
+        pthread_mutex_lock(&g_ctl_lock);
+        act = core_sysctl_classify(g_sct, mib, namelen, getpid());
+        pthread_mutex_unlock(&g_ctl_lock);
+    }
+    if (act == CORE_SYSCTL_DENY_ENOENT || act == CORE_SYSCTL_SPOOF_EMPTY_STR ||
+        act == CORE_SYSCTL_SPOOF_ZERO_INT) {
+        log_event("SYSCTL_ACT", act == CORE_SYSCTL_SPOOF_ZERO_INT ? "zero" :
+                                (act == CORE_SYSCTL_SPOOF_EMPTY_STR ? "empty" : "enoent"));
+        return handle_sysctl_action(act, oldp, oldlenp, 0);
+    }
+    int r = orig_sysctl(mib, namelen, oldp, oldlenp, newp, newlen);
+    return handle_sysctl_action(act, oldp, oldlenp, r);
+}
+
+static int hook_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *newp, size_t newlen) {
+    core_sysctl_action_t act = core_sysctl_classify_name(name);
+    if (act == CORE_SYSCTL_DENY_ENOENT || act == CORE_SYSCTL_SPOOF_EMPTY_STR ||
+        act == CORE_SYSCTL_SPOOF_ZERO_INT) {
+        log_event("SYSCTLBYNAME_ACT", name ? name : "?");
+        return handle_sysctl_action(act, oldp, oldlenp, 0);
+    }
+    return orig_sysctlbyname(name, oldp, oldlenp, newp, newlen);
+}
+
+static kern_return_t hook_vm_protect(vm_map_t target, vm_address_t addr, vm_size_t size,
+                                     boolean_t set_max, vm_prot_t new_prot) {
+    (void)set_max;
+    bool ext = is_caller_external((uintptr_t)__builtin_return_address(0));
+    if (g_prof.vm_protect_guard && target == mach_task_self() && g_vmg) {
+        bool ok = core_vm_guard_allow_protect(g_vmg, (uint64_t)addr, (uint64_t)size,
+                                              (int32_t)new_prot, ext);
+        if (!ok) {
+            log_event("DENY_VM_PROTECT", "code_write");
+            return KERN_PROTECTION_FAILURE;
+        }
+    }
+    return orig_vm_protect(target, addr, size, set_max, new_prot);
+}
+
+static bool vm_addr_is_restricted(uintptr_t addr) {
+    if (g_self_end > g_self_start && addr >= g_self_start && addr < g_self_end) return true;
+    if (g_shim_end > g_shim_start && addr >= g_shim_start && addr < g_shim_end) return true;
+    if (orig_dladdr) {
+        Dl_info di;
+        memset(&di, 0, sizeof(di));
+        if (orig_dladdr((const void *)addr, &di) && di.dli_fname &&
+            core_objc_is_hidden_image_path(di.dli_fname)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool vm_region_is_opaque_rx(uintptr_t start, int prot) {
+    if (prot <= 0 || !(prot & VM_PROT_EXECUTE) || !(prot & VM_PROT_READ)) return false;
+    uint32_t magic = 0;
+    memcpy(&magic, (const void *)start, sizeof(magic));
+    if (magic == MH_MAGIC_64 || magic == MH_MAGIC ||
+        magic == MH_CIGAM_64 || magic == MH_CIGAM) {
+        return false;
+    }
+    /* Shared-cache dylibs inside dyld_shared_cache lack per-region Mach-O headers. */
+    if (orig_dladdr) {
+        Dl_info di;
+        memset(&di, 0, sizeof(di));
+        if (orig_dladdr((const void *)start, &di) && di.dli_fname &&
+            !core_objc_is_hidden_image_path(di.dli_fname)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void drop_obj_port(mach_port_t *object_name) {
+    if (object_name && *object_name != MACH_PORT_NULL) {
+        mach_port_deallocate(mach_task_self(), *object_name);
+        *object_name = MACH_PORT_NULL;
+    }
+}
+
+static void log_vm_skip_once(const char *tag, uintptr_t addr) {
+    static _Atomic int s_vm_log = 0;
+    if (atomic_fetch_add(&s_vm_log, 1) < 12) {
+        char msg[48];
+        snprintf(msg, sizeof(msg), "%s %#llx", tag, (unsigned long long)addr);
+        log_event("BLOCK_VMREGION", msg);
+    }
+}
+
+static bool handle_vm_region_hit(uintptr_t q, uintptr_t rstart, uintptr_t rsize,
+                                 vm_region_flavor_t flavor, vm_region_info_t info,
+                                 mach_msg_type_number_t *infoCnt,
+                                 mach_port_t *object_name,
+                                 const char *pt_tag, const char *skip_tag,
+                                 bool *out_should_skip) {
+    *out_should_skip = false;
+    if (!vm_addr_is_restricted(rstart)) return false;
+    if (flavor == VM_REGION_BASIC_INFO_64 && info && infoCnt &&
+        *infoCnt >= VM_REGION_BASIC_INFO_COUNT_64 &&
+        rstart < q && q < rstart + rsize) {
+        vm_region_basic_info_64_t basic = (vm_region_basic_info_64_t)info;
+        basic->protection = VM_PROT_READ;
+        basic->max_protection = VM_PROT_READ;
+        drop_obj_port(object_name);
+        log_vm_skip_once(pt_tag, rstart);
+        return true;
+    }
+    drop_obj_port(object_name);
+    log_vm_skip_once(skip_tag, rstart);
+    *out_should_skip = true;
+    return true;
+}
+
+static bool should_skip_vm_recurse(uintptr_t rstart, vm_region_recurse_info_t info,
+                                   mach_msg_type_number_t *infoCnt,
+                                   const char *r_tag, const char *o_tag) {
+    int prot = (info && infoCnt && *infoCnt >= 4) ? (int)((vm_region_submap_info_64_t)info)->protection : -1;
+    bool restr = vm_addr_is_restricted(rstart);
+    bool opaq = !restr && vm_region_is_opaque_rx(rstart, prot);
+    if (!restr && !opaq) return false;
+    log_vm_skip_once(restr ? r_tag : o_tag, rstart);
+    return true;
+}
+
+static kern_return_t hook_vm_region_64(vm_map_read_t task, vm_address_t *address,
+                                       vm_size_t *size, vm_region_flavor_t flavor,
+                                       vm_region_info_t info, mach_msg_type_number_t *infoCnt,
+                                       mach_port_t *object_name) {
+    if (!orig_vm_region_64) return KERN_FAILURE;
+    vm_address_t q = address ? *address : 0;
+    bool ext = !g_in_hook && is_caller_external((uintptr_t)__builtin_return_address(0));
+    for (;;) {
+        kern_return_t kr = orig_vm_region_64(task, address, size, flavor, info, infoCnt, object_name);
+        if (kr != KERN_SUCCESS || !ext || !address || !size) return kr;
+        bool skip = false;
+        if (!handle_vm_region_hit((uintptr_t)q, (uintptr_t)*address, (uintptr_t)*size,
+                                  flavor, info, infoCnt, object_name,
+                                  "vm64_pt", "vm64_skip", &skip)) {
+            return kr;
+        }
+        if (!skip) return kr;
+        if (*size == 0) return KERN_INVALID_ADDRESS;
+        *address += *size;
+    }
+}
+
+static kern_return_t hook_vm_region_recurse_64(vm_map_read_t task, vm_address_t *address,
+                                               vm_size_t *size, natural_t *nesting_depth,
+                                               vm_region_recurse_info_t info,
+                                               mach_msg_type_number_t *infoCnt) {
+    if (!orig_vm_region_recurse_64) return KERN_FAILURE;
+    bool ext = !g_in_hook && is_caller_external((uintptr_t)__builtin_return_address(0));
+    for (;;) {
+        kern_return_t kr = orig_vm_region_recurse_64(task, address, size, nesting_depth, info, infoCnt);
+        if (kr != KERN_SUCCESS || !ext || !address || !size) return kr;
+        if (!should_skip_vm_recurse((uintptr_t)*address, info, infoCnt, "vmrec64_r", "vmrec64_o")) return kr;
+        if (*size == 0) return KERN_INVALID_ADDRESS;
+        *address += *size;
+    }
+}
+
+static kern_return_t hook_mach_vm_region(vm_map_read_t task, mach_vm_address_t *address,
+                                         mach_vm_size_t *size, vm_region_flavor_t flavor,
+                                         vm_region_info_t info, mach_msg_type_number_t *infoCnt,
+                                         mach_port_t *object_name) {
+    if (!orig_mach_vm_region) return KERN_FAILURE;
+    mach_vm_address_t q = address ? *address : 0;
+    bool ext = !g_in_hook && is_caller_external((uintptr_t)__builtin_return_address(0));
+    for (;;) {
+        kern_return_t kr = orig_mach_vm_region(task, address, size, flavor, info, infoCnt, object_name);
+        if (kr != KERN_SUCCESS || !ext || !address || !size) return kr;
+        bool skip = false;
+        if (!handle_vm_region_hit((uintptr_t)q, (uintptr_t)*address, (uintptr_t)*size,
+                                  flavor, info, infoCnt, object_name,
+                                  "mvm_pt", "mvm_skip", &skip)) {
+            return kr;
+        }
+        if (!skip) return kr;
+        if (*size == 0) return KERN_INVALID_ADDRESS;
+        *address += *size;
+    }
+}
+
+static kern_return_t hook_mach_vm_region_recurse(vm_map_read_t task, mach_vm_address_t *address,
+                                                 mach_vm_size_t *size, natural_t *nesting_depth,
+                                                 vm_region_recurse_info_t info,
+                                                 mach_msg_type_number_t *infoCnt) {
+    if (!orig_mach_vm_region_recurse) return KERN_FAILURE;
+    bool ext = !g_in_hook && is_caller_external((uintptr_t)__builtin_return_address(0));
+    for (;;) {
+        kern_return_t kr = orig_mach_vm_region_recurse(task, address, size, nesting_depth, info, infoCnt);
+        if (kr != KERN_SUCCESS || !ext || !address || !size) return kr;
+        if (!should_skip_vm_recurse((uintptr_t)*address, info, infoCnt, "mvmrec_r", "mvmrec_o")) return kr;
+        if (*size == 0) return KERN_INVALID_ADDRESS;
+        *address += *size;
+    }
+}
+
+static int hook_mprotect(void *addr, size_t len, int prot) {
+    bool ext = is_caller_external((uintptr_t)__builtin_return_address(0));
+    if (g_prof.vm_protect_guard && g_vmg && (prot & PROT_WRITE)) {
+        if (!core_vm_guard_allow_protect(g_vmg, (uint64_t)(uintptr_t)addr, (uint64_t)len,
+                                         CORE_VM_PROT_WRITE, ext)) {
+            errno = EACCES;
+            return -1;
+        }
+    }
+    return orig_mprotect(addr, len, prot);
+}
+
+static int xpc_neutralize(void *req, void **reply, int *out_rc) {
+    if (!req || !xpc_dict_get_u64) return 0;
+    if (xpc_dict_get_u64(req, "jb-domain") != 0) {
+        if (reply) *reply = NULL;
+        *out_rc = CORE_XPC_STOCK_JB_ERR;
+        return 1;
+    }
+    if (xpc_dict_get_u64(req, "subsystem") == 3 && xpc_dict_get_u64(req, "routine") == 815) {
+        if (reply) {
+            void *d = xpc_dict_create ? xpc_dict_create(NULL, NULL, 0) : NULL;
+            if (d && xpc_dict_set_i64) xpc_dict_set_i64(d, "error", CORE_XPC_DEPLATFORM_ERR);
+            *reply = d;
+        }
+        *out_rc = CORE_XPC_DEPLATFORM_ERR;
+        return 1;
+    }
+    return 0;
+}
+
+static int hook_xpc_pipe_routine(void *pipe, void *req, void **reply) {
+    int rc = 0;
+    if (xpc_neutralize(req, reply, &rc)) {
+        log_event("XPC_NEUTRALIZED", "xpc_pipe_routine");
+        return rc;
+    }
+    return orig_xpc_pipe_routine(pipe, req, reply);
+}
+
+static int hook_xpc_pipe_routine_with_flags(void *pipe, void *req, void **reply, uint32_t flags) {
+    int rc = 0;
+    if (xpc_neutralize(req, reply, &rc)) {
+        log_event("XPC_NEUTRALIZED", "xpc_pipe_routine_with_flags");
+        return rc;
+    }
+    return orig_xpc_pipe_routine_with_flags(pipe, req, reply, flags);
+}
+
+static bool is_hidden_dyld_name(const char *name) {
+    return core_objc_is_hidden_image_path(name);
+}
+
+static uint32_t map_visible_dyld_index(uint32_t visible_idx, uint32_t *out_visible_count) {
+    uint32_t total = orig_dyld_image_count();
+    uint32_t seen = 0;
+    uint32_t mapped = UINT32_MAX;
+    for (uint32_t i = 0; i < total; i++) {
+        const char *name = orig_dyld_get_image_name(i);
+        if (is_hidden_dyld_name(name)) continue;
+        if (seen == visible_idx && mapped == UINT32_MAX) {
+            mapped = i;
+            if (!out_visible_count) return mapped;
+        }
+        seen++;
+    }
+    if (out_visible_count) *out_visible_count = seen;
+    return mapped;
+}
+
+static uint32_t hook_dyld_image_count(void) {
+    if (!is_caller_external((uintptr_t)__builtin_return_address(0))) {
+        return orig_dyld_image_count();
+    }
+    uint32_t vis = 0;
+    (void)map_visible_dyld_index(UINT32_MAX, &vis);
+    return vis;
+}
+
+static const char *hook_dyld_get_image_name(uint32_t idx) {
+    if (!is_caller_external((uintptr_t)__builtin_return_address(0))) {
+        return orig_dyld_get_image_name(idx);
+    }
+    uint32_t raw = map_visible_dyld_index(idx, NULL);
+    return raw == UINT32_MAX ? NULL : orig_dyld_get_image_name(raw);
+}
+
+static const struct mach_header *hook_dyld_get_image_header(uint32_t idx) {
+    if (!is_caller_external((uintptr_t)__builtin_return_address(0))) {
+        return orig_dyld_get_image_header(idx);
+    }
+    uint32_t raw = map_visible_dyld_index(idx, NULL);
+    return raw == UINT32_MAX ? NULL : orig_dyld_get_image_header(raw);
+}
+
+static intptr_t hook_dyld_get_image_vmaddr_slide(uint32_t idx) {
+    if (!is_caller_external((uintptr_t)__builtin_return_address(0))) {
+        return orig_dyld_get_image_vmaddr_slide(idx);
+    }
+    uint32_t raw = map_visible_dyld_index(idx, NULL);
+    return raw == UINT32_MAX ? 0 : orig_dyld_get_image_vmaddr_slide(raw);
+}
+
+static char *hook_getenv(const char *name) {
+    if (name && is_caller_external((uintptr_t)__builtin_return_address(0))) {
+        if (strcmp(name, "DYLD_INSERT_LIBRARIES") == 0 ||
+            strcmp(name, "_MSSafeMode") == 0 ||
+            strcmp(name, "DISABLE_TWEAKS") == 0) {
+            return NULL;
+        }
+    }
+    return orig_getenv(name);
+}
+
+static pid_t hook_fork(void) {
+    if (is_caller_external((uintptr_t)__builtin_return_address(0))) {
+        log_event("BLOCK_FORK", "ret=-1");
+        errno = EPERM;
+        return -1;
+    }
+    return orig_fork ? orig_fork() : -1;
+}
+
+static FILE *hook_fopen(const char *path, const char *mode) {
+    if (!g_in_hook && path && is_caller_external((uintptr_t)__builtin_return_address(0))) {
+        g_in_hook++;
+        bool blocked = core_path_is_restricted(path);
+        g_in_hook--;
+        if (blocked) {
+            log_event("BLOCK_FOPEN", path);
+            errno = ENOENT;
+            return NULL;
+        }
+    }
+    return orig_fopen(path, mode);
+}
+
+static void *hook_opendir(const char *path) {
+    if (!g_in_hook && path && is_caller_external((uintptr_t)__builtin_return_address(0))) {
+        g_in_hook++;
+        bool blocked = core_path_is_restricted(path);
+        g_in_hook--;
+        if (blocked) {
+            log_event("BLOCK_OPENDIR", path);
+            errno = ENOENT;
+            return NULL;
+        }
+    }
+    return orig_opendir ? orig_opendir(path) : NULL;
+}
+
+static void *hook___opendir2(const char *path, int flags) {
+    if (!g_in_hook && path && is_caller_external((uintptr_t)__builtin_return_address(0))) {
+        g_in_hook++;
+        bool blocked = core_path_is_restricted(path);
+        g_in_hook--;
+        if (blocked) {
+            log_event("BLOCK_OPENDIR2", path);
+            errno = ENOENT;
+            return NULL;
+        }
+    }
+    return orig___opendir2 ? orig___opendir2(path, flags) : NULL;
+}
+
+static ssize_t hook_readlink(const char *path, char *buf, size_t bufsiz) {
+    if (!g_in_hook && path && is_caller_external((uintptr_t)__builtin_return_address(0))) {
+        g_in_hook++;
+        bool blocked = core_path_is_restricted(path);
+        g_in_hook--;
+        if (blocked) {
+            log_event("BLOCK_READLINK", path);
+            errno = ENOENT;
+            return -1;
+        }
+    }
+    return raw_readlink(path, buf, bufsiz);
+}
+
+static int hook_faccessat(int dirfd, const char *path, int mode, int flags) {
+    if (!g_in_hook && path && is_caller_external((uintptr_t)__builtin_return_address(0))) {
+        g_in_hook++;
+        bool blocked = core_path_is_restricted(path);
+        g_in_hook--;
+        if (blocked) {
+            log_event("BLOCK_FACCESSAT", path);
+            errno = ENOENT;
+            return -1;
+        }
+    }
+    return orig_faccessat ? orig_faccessat(dirfd, path, mode, flags) : -1;
+}
+
+static int hook_unmount(const char *dir, int flags) {
+    if (!g_in_hook && dir && is_caller_external((uintptr_t)__builtin_return_address(0))) {
+        g_in_hook++;
+        bool blocked = core_path_is_restricted(dir);
+        g_in_hook--;
+        if (blocked) {
+            log_event("BLOCK_UNMOUNT", dir);
+            errno = ENOENT;
+            return -1;
+        }
+    }
+    return orig_unmount ? orig_unmount(dir, flags) : -1;
+}
+
+static long hook_pathconf(const char *path, int name) {
+    if (!g_in_hook && path && is_caller_external((uintptr_t)__builtin_return_address(0))) {
+        g_in_hook++;
+        bool blocked = core_path_is_restricted(path);
+        g_in_hook--;
+        if (blocked) {
+            log_event("BLOCK_PATHCONF", path);
+            errno = ENOENT;
+            return -1;
+        }
+    }
+    return orig_pathconf ? orig_pathconf(path, name) : -1;
+}
+
+static int hook_utimes(const char *path, const struct timeval *times) {
+    if (!g_in_hook && path && is_caller_external((uintptr_t)__builtin_return_address(0))) {
+        g_in_hook++;
+        bool blocked = core_path_is_restricted(path);
+        g_in_hook--;
+        if (blocked) {
+            log_event("BLOCK_UTIMES", path);
+            errno = ENOENT;
+            return -1;
+        }
+    }
+    return orig_utimes ? orig_utimes(path, times) : -1;
+}
+
+static int hook_syscall(int number, ...) {
+    va_list ap;
+    va_start(ap, number);
+    uint64_t a0 = va_arg(ap, uint64_t);
+    uint64_t a1 = va_arg(ap, uint64_t);
+    uint64_t a2 = va_arg(ap, uint64_t);
+    uint64_t a3 = va_arg(ap, uint64_t);
+    uint64_t a4 = va_arg(ap, uint64_t);
+    uint64_t a5 = va_arg(ap, uint64_t);
+    va_end(ap);
+
+    bool ext = is_caller_external((uintptr_t)__builtin_return_address(0));
+    if (ext && !g_in_hook) {
+        if (number == SYS_fork) {
+            log_event("BLOCK_SYSCALL_FORK", "ret=-1");
+            errno = EPERM;
+            return -1;
+        }
+        if (number == SYS_ptrace && (int)a0 == CORE_PT_DENY_ATTACH) {
+            log_event("BLOCK_SYSCALL_PTRACE", "deny_attach");
+            return 0;
+        }
+        if (number == SYS_access || number == SYS_open || number == SYS_stat ||
+            number == (int)CORE_SYS_stat64 || number == SYS_lstat ||
+            number == (int)CORE_SYS_lstat64 || number == SYS_readlink ||
+            number == SYS_unmount || number == SYS_statfs || number == 345) {
+            const char *p = (a0 >= 0x100000000ULL) ? (const char *)(uintptr_t)a0 : NULL;
+            if (p) {
+                g_in_hook++;
+                bool blocked = core_path_is_restricted(p);
+                g_in_hook--;
+                if (blocked) {
+                    log_event("BLOCK_SYSCALL_PATH", p);
+                    errno = ENOENT;
+                    return -1;
+                }
+            }
+        } else if (number == SYS_openat || number == 466 /* SYS_faccessat */) {
+            const char *p = (a1 >= 0x100000000ULL) ? (const char *)(uintptr_t)a1 : NULL;
+            if (p) {
+                g_in_hook++;
+                bool blocked = core_path_is_restricted(p);
+                g_in_hook--;
+                if (blocked) {
+                    log_event("BLOCK_SYSCALL_AT", p);
+                    errno = ENOENT;
+                    return -1;
+                }
+            }
+        }
+    }
+    uint32_t carry = 0;
+    long r = core_raw_syscall6((uint64_t)(uint32_t)number, a0, a1, a2, a3, a4, a5, &carry);
+    if (carry) {
+        errno = (int)r;
+        return -1;
+    }
+    return (int)r;
+}
+
+typedef void (*core_add_image_cb_t)(const struct mach_header *, intptr_t);
+#define CORE_MAX_ADD_IMG_CBS 16
+static core_add_image_cb_t g_add_img_cbs[CORE_MAX_ADD_IMG_CBS];
+static uint32_t g_add_img_cb_count = 0;
+
+static void dispatch_add_img_proxy(uint32_t idx, const struct mach_header *mh, intptr_t slide) {
+    core_add_image_cb_t cb = g_add_img_cbs[idx];
+    if (!cb || !mh) return;
+    Dl_info di;
+    if (orig_dladdr && orig_dladdr(mh, &di) && di.dli_fname && is_hidden_dyld_name(di.dli_fname)) {
+        return;
+    }
+    cb(mh, slide);
+}
+
+#define DEFINE_ADD_IMG_PROXY(N) \
+    static void add_img_proxy_##N(const struct mach_header *mh, intptr_t slide) { \
+        dispatch_add_img_proxy(N, mh, slide); \
+    }
+
+DEFINE_ADD_IMG_PROXY(0)  DEFINE_ADD_IMG_PROXY(1)  DEFINE_ADD_IMG_PROXY(2)  DEFINE_ADD_IMG_PROXY(3)
+DEFINE_ADD_IMG_PROXY(4)  DEFINE_ADD_IMG_PROXY(5)  DEFINE_ADD_IMG_PROXY(6)  DEFINE_ADD_IMG_PROXY(7)
+DEFINE_ADD_IMG_PROXY(8)  DEFINE_ADD_IMG_PROXY(9)  DEFINE_ADD_IMG_PROXY(10) DEFINE_ADD_IMG_PROXY(11)
+DEFINE_ADD_IMG_PROXY(12) DEFINE_ADD_IMG_PROXY(13) DEFINE_ADD_IMG_PROXY(14) DEFINE_ADD_IMG_PROXY(15)
+
+static const core_add_image_cb_t g_add_img_proxies[CORE_MAX_ADD_IMG_CBS] = {
+    add_img_proxy_0,  add_img_proxy_1,  add_img_proxy_2,  add_img_proxy_3,
+    add_img_proxy_4,  add_img_proxy_5,  add_img_proxy_6,  add_img_proxy_7,
+    add_img_proxy_8,  add_img_proxy_9,  add_img_proxy_10, add_img_proxy_11,
+    add_img_proxy_12, add_img_proxy_13, add_img_proxy_14, add_img_proxy_15
+};
+
+static int hook_UIApplicationMain(int argc, char **argv, void *principalClassName, void *delegateClassName) {
+    log_event("UIAPP_MAIN", "enter");
+    core_objc_try_late_hooks(NULL);
+    return orig_UIApplicationMain
+               ? orig_UIApplicationMain(argc, argv, principalClassName, delegateClassName)
+               : 1;
+}
+
+static void log_term_site(const char *tag, uintptr_t ra, int code) {
+    if (!g_diag) return;
+    Dl_info di;
+    if (orig_dladdr && orig_dladdr((const void *)ra, &di) && di.dli_fname) {
+        uintptr_t off = ra - (uintptr_t)di.dli_fbase;
+        char msg[CORE_DIAG_LINE_MAX];
+        snprintf(msg, sizeof(msg), "%s+0x%lx code=%d", di.dli_fname, (unsigned long)off, code);
+        log_event(tag, msg);
+    } else {
+        char msg[64];
+        snprintf(msg, sizeof(msg), "ra=0x%lx code=%d", (unsigned long)ra, code);
+        log_event(tag, msg);
+    }
+    core_next_flush_diag_now();
+}
+
+static void hook_exit(int status) {
+    log_term_site("C_EXIT", (uintptr_t)__builtin_return_address(0), status);
+    if (orig_exit) orig_exit(status);
+    __builtin_unreachable();
+}
+
+static void hook__exit(int status) {
+    log_term_site("C__EXIT", (uintptr_t)__builtin_return_address(0), status);
+    if (orig__exit) orig__exit(status);
+    __builtin_unreachable();
+}
+
+static void hook_abort(void) {
+    log_term_site("C_ABORT", (uintptr_t)__builtin_return_address(0), -1);
+    if (orig_abort) orig_abort();
+    __builtin_unreachable();
+}
+
+static void hook_abort_with_payload(uint32_t ns, uint64_t code, void *p, uint32_t psize,
+                                    const char *reason, uint64_t flags) {
+    log_term_site("C_ABORT_PL", (uintptr_t)__builtin_return_address(0), (int)code);
+    if (orig_abort_with_payload) orig_abort_with_payload(ns, code, p, psize, reason, flags);
+}
+
+static bool is_restricted_mach_service(const char *name) {
+    if (!name || !name[0]) return false;
+    if (strncmp(name, "cy:", 3) == 0 || strncmp(name, "lh:", 3) == 0 ||
+        strncmp(name, "rbs:", 4) == 0) {
+        return true;
+    }
+    static const char *const kSub[] = {
+        "org.coolstar", "org.saurik", "com.saurik", "com.opa334",
+        "me.jjolano", "jailbreakd", "corenext", "ellekit", "libhooker",
+        "substitute", "kr.iolate", "ws.hbang", "net.angelxwind", "tigisoftware"
+    };
+    for (size_t i = 0; i < sizeof(kSub) / sizeof(kSub[0]); i++) {
+        if (strstr(name, kSub[i]) != NULL) return true;
+    }
+    return false;
+}
+
+static bool is_restricted_write_target(const char *path) {
+    if (!path || !path[0]) return false;
+    if (core_path_is_restricted(path)) return true;
+    char norm[1024];
+    if (!core_path_normalize(path, norm, sizeof(norm))) return false;
+    return strncmp(norm, "/private/", 9) == 0 && strchr(norm + 9, '/') == NULL;
+}
+
+static int hook_ptrace(int request, pid_t pid, char *addr, int data) {
+    if (request == CORE_PT_DENY_ATTACH) {
+        log_event("BLOCK_PTRACE", "PT_DENY_ATTACH");
+        return 0;
+    }
+    return orig_ptrace ? orig_ptrace(request, pid, addr, data) : 0;
+}
+
+static pid_t hook_getppid(void) {
+    (void)orig_getppid;
+    return 1;
+}
+
+static int sanitize_csops_result(int rc, pid_t pid, unsigned int ops, void *useraddr, size_t usersize) {
+    if (rc == 0 && (pid == 0 || pid == getpid()) &&
+        ops == CORE_CS_OPS_STATUS && useraddr && usersize >= sizeof(uint32_t)) {
+        uint32_t flags = 0;
+        memcpy(&flags, useraddr, sizeof(flags));
+        uint32_t patched = (flags | CORE_CS_VALID) & ~CORE_CS_DEBUGGED;
+        if (patched != flags) {
+            memcpy(useraddr, &patched, sizeof(patched));
+            log_event("CSOPS_SANITIZE", "status");
+        }
+    }
+    return rc;
+}
+
+static int hook_csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize) {
+    int rc = orig_csops ? orig_csops(pid, ops, useraddr, usersize) : -1;
+    return sanitize_csops_result(rc, pid, ops, useraddr, usersize);
+}
+
+static int hook_csops_audittoken(pid_t pid, unsigned int ops, void *useraddr,
+                                 size_t usersize, void *audittoken) {
+    int rc = orig_csops_audittoken ? orig_csops_audittoken(pid, ops, useraddr, usersize, audittoken) : -1;
+    return sanitize_csops_result(rc, pid, ops, useraddr, usersize);
+}
+
+static bool sandbox_should_deny(const char *op, int type, const char *filter_arg) {
+    if (!op) return false;
+    if (strcmp(op, "process-fork") == 0) return true;
+    int kind = type & 0x1F;
+    if (!filter_arg) return false;
+    if (kind == 1) return is_restricted_write_target(filter_arg);
+    if (kind == 2 || kind == 3) return is_restricted_mach_service(filter_arg);
+    return false;
+}
+
+static int hook_sandbox_check(pid_t pid, const char *operation, int type, ...) {
+    va_list args;
+    va_start(args, type);
+    int kind = type & 0x1F;
+    if (kind == 0) {
+        va_end(args);
+        if (sandbox_should_deny(operation, type, NULL)) {
+            log_event("BLOCK_SANDBOX", operation ? operation : "fork");
+            return 1;
+        }
+        return orig_sandbox_check ? orig_sandbox_check(pid, operation, type) : 0;
+    }
+    const char *farg = va_arg(args, const char *);
+    va_end(args);
+    if (sandbox_should_deny(operation, type, (kind <= 4) ? farg : NULL)) {
+        log_event("BLOCK_SANDBOX", farg ? farg : (operation ? operation : "arg"));
+        return 1;
+    }
+    return orig_sandbox_check ? orig_sandbox_check(pid, operation, type, farg) : 0;
+}
+
+static int hook_sandbox_check_by_audit_token(audit_token_t au, const char *operation, int type, ...) {
+    va_list args;
+    va_start(args, type);
+    bool is_self = ((pid_t)au.val[5] == getpid());
+    int kind = type & 0x1F;
+    if (kind == 0) {
+        va_end(args);
+        if (is_self && sandbox_should_deny(operation, type, NULL)) {
+            log_event("BLOCK_SANDBOX_AU", operation ? operation : "fork");
+            return 1;
+        }
+        return orig_sandbox_check_by_audit_token ? orig_sandbox_check_by_audit_token(au, operation, type) : 0;
+    }
+    const char *farg = va_arg(args, const char *);
+    va_end(args);
+    if (is_self && sandbox_should_deny(operation, type, (kind <= 4) ? farg : NULL)) {
+        log_event("BLOCK_SANDBOX_AU", farg ? farg : (operation ? operation : "arg"));
+        return 1;
+    }
+    return orig_sandbox_check_by_audit_token ? orig_sandbox_check_by_audit_token(au, operation, type, farg) : 0;
+}
+
+static int hook_bootstrap_look_up(mach_port_t bp, const char *service_name, mach_port_t *sp) {
+    if (is_restricted_mach_service(service_name)) {
+        log_event("BLOCK_BOOTSTRAP", service_name);
+        if (sp) *sp = MACH_PORT_NULL;
+        return CORE_BOOTSTRAP_NOT_PRIVILEGED;
+    }
+    return orig_bootstrap_look_up ? orig_bootstrap_look_up(bp, service_name, sp) : CORE_BOOTSTRAP_NOT_PRIVILEGED;
+}
+
+static int hook_bootstrap_look_up2(mach_port_t bp, const char *service_name, mach_port_t *sp,
+                                   pid_t target_pid, uint64_t flags) {
+    if (is_restricted_mach_service(service_name)) {
+        log_event("BLOCK_BOOTSTRAP2", service_name);
+        if (sp) *sp = MACH_PORT_NULL;
+        return CORE_BOOTSTRAP_NOT_PRIVILEGED;
+    }
+    return orig_bootstrap_look_up2 ? orig_bootstrap_look_up2(bp, service_name, sp, target_pid, flags) : CORE_BOOTSTRAP_NOT_PRIVILEGED;
+}
+
+static int hook_bootstrap_look_up3(mach_port_t bp, const char *service_name, mach_port_t *sp,
+                                   pid_t target_pid, const void *uuid, uint64_t flags) {
+    if (is_restricted_mach_service(service_name)) {
+        log_event("BLOCK_BOOTSTRAP3", service_name);
+        if (sp) *sp = MACH_PORT_NULL;
+        return CORE_BOOTSTRAP_NOT_PRIVILEGED;
+    }
+    return orig_bootstrap_look_up3 ? orig_bootstrap_look_up3(bp, service_name, sp, target_pid, uuid, flags) : CORE_BOOTSTRAP_NOT_PRIVILEGED;
+}
+
+static int hook_bootstrap_check_in(mach_port_t bp, const char *service_name, mach_port_t *sp) {
+    if (is_restricted_mach_service(service_name)) {
+        log_event("BLOCK_BOOTSTRAP_CI", service_name);
+        if (sp) *sp = MACH_PORT_NULL;
+        return CORE_BOOTSTRAP_NOT_PRIVILEGED;
+    }
+    return orig_bootstrap_check_in ? orig_bootstrap_check_in(bp, service_name, sp) : CORE_BOOTSTRAP_NOT_PRIVILEGED;
+}
+
+static int hook_bootstrap_check_in2(mach_port_t bp, const char *service_name, mach_port_t *sp, uint64_t flags) {
+    if (is_restricted_mach_service(service_name)) {
+        log_event("BLOCK_BOOTSTRAP_CI2", service_name);
+        if (sp) *sp = MACH_PORT_NULL;
+        return CORE_BOOTSTRAP_NOT_PRIVILEGED;
+    }
+    return orig_bootstrap_check_in2 ? orig_bootstrap_check_in2(bp, service_name, sp, flags) : CORE_BOOTSTRAP_NOT_PRIVILEGED;
+}
+
+static mach_msg_return_t hook_mach_msg(mach_msg_header_t *msg, mach_msg_option_t option,
+                                       mach_msg_size_t send_size, mach_msg_size_t rcv_size,
+                                       mach_port_name_t rcv_name, mach_msg_timeout_t timeout,
+                                       mach_port_name_t notify) {
+    static _Thread_local bool c_jb_magic_pending = false;
+    if (msg && (option & MACH_SEND_MSG) && send_size >= sizeof(mach_msg_header_t) + 16U) {
+        const uint64_t *body = (const uint64_t *)((const uint8_t *)msg + sizeof(mach_msg_header_t));
+        if (body[0] == CORE_JBSERVER_MAGIC) {
+            c_jb_magic_pending = true;
+            log_event("BLOCK_MACH_JBPROBE", "send");
+            if (!(option & MACH_RCV_MSG)) {
+                return MACH_MSG_SUCCESS;
+            }
+        }
+    }
+    if (msg && (option & MACH_RCV_MSG) && c_jb_magic_pending) {
+        c_jb_magic_pending = false;
+        if (rcv_size >= sizeof(mach_msg_header_t) + 24U) {
+            msg->msgh_bits = 0;
+            msg->msgh_size = sizeof(mach_msg_header_t) + 24U;
+            msg->msgh_remote_port = MACH_PORT_NULL;
+            msg->msgh_local_port = MACH_PORT_NULL;
+            uint64_t *body = (uint64_t *)((uint8_t *)msg + sizeof(mach_msg_header_t));
+            body[0] = CORE_JBSERVER_MAGIC;
+            body[1] = 0;
+            body[2] = (uint64_t)-1;
+            return MACH_MSG_SUCCESS;
+        }
+        return MACH_RCV_TOO_LARGE;
+    }
+    return orig_mach_msg(msg, option, send_size, rcv_size, rcv_name, timeout, notify);
+}
+
+static void *hook_xpc_connection_create_mach_service(const char *name, void *targetq, uint64_t flags) {
+    if (is_restricted_mach_service(name)) {
+        log_event("BLOCK_XPC_CREATE", name);
+        char anon[64];
+        snprintf(anon, sizeof(anon), "cn-unavail-%d", (int)getpid());
+        return orig_xpc_connection_create_mach_service(anon, targetq, flags);
+    }
+    return orig_xpc_connection_create_mach_service(name, targetq, flags);
+}
+
+static void hook_xpc_connection_activate(void *conn) {
+    if (orig_xpc_connection_activate) orig_xpc_connection_activate(conn);
+}
+
+static void hook_xpc_connection_resume(void *conn) {
+    if (orig_xpc_connection_resume) orig_xpc_connection_resume(conn);
+}
+
+static void hook_xpc_connection_cancel(void *conn) {
+    if (orig_xpc_connection_cancel) orig_xpc_connection_cancel(conn);
+}
+
+static kern_return_t hook_task_for_pid(mach_port_name_t target_tport, int pid, mach_port_name_t *t) {
+    if (pid != (int)getpid()) {
+        log_event("BLOCK_TASK_FOR_PID", "ext");
+        if (t) *t = MACH_PORT_NULL;
+        return KERN_FAILURE;
+    }
+    return orig_task_for_pid(target_tport, pid, t);
+}
+
+static kern_return_t hook_host_get_special_port(host_priv_t host_priv, int node, int which, mach_port_t *port) {
+    kern_return_t r = orig_host_get_special_port(host_priv, node, which, port);
+    if (r == KERN_SUCCESS && which == HOST_PRIV_PORT) {
+        log_event("BLOCK_HOST_SPECIAL", "HOST_PRIV_PORT");
+        if (port && *port != MACH_PORT_NULL) {
+            mach_port_deallocate(mach_task_self(), *port);
+            *port = MACH_PORT_NULL;
+        }
+        return KERN_FAILURE;
+    }
+    return r;
+}
+
+static kern_return_t hook_task_get_special_port(task_inspect_t task, int which_port, mach_port_t *special_port) {
+    kern_return_t r = orig_task_get_special_port(task, which_port, special_port);
+    if (r == KERN_SUCCESS && which_port != TASK_BOOTSTRAP_PORT && which_port != TASK_ACCESS_PORT) {
+        log_event("BLOCK_TASK_SPECIAL", "elevated");
+        if (special_port && *special_port != MACH_PORT_NULL) {
+            mach_port_deallocate(mach_task_self(), *special_port);
+            *special_port = MACH_PORT_NULL;
+        }
+        return KERN_FAILURE;
+    }
+    return r;
+}
+
+static int hook_proc_pidinfo(int pid, int flavor, uint64_t arg, void *buffer, int buffersize) {
+    int r = orig_proc_pidinfo ? orig_proc_pidinfo(pid, flavor, arg, buffer, buffersize) : -1;
+    if (r >= 0x14 && buffer && (pid == 0 || pid == (int)getpid()) &&
+        (flavor == CORE_PROC_PIDTBSDINFO || flavor == CORE_PROC_PIDTASKALLINFO)) {
+        uint32_t *u32 = (uint32_t *)buffer;
+        u32[0] &= ~(uint32_t)CORE_P_LTRACED;
+        u32[4] = 1U; /* pbi_ppid at offset 0x10 */
+    }
+    return r;
+}
+
+static int hook_proc_pidpath(int pid, void *buffer, uint32_t buffersize) {
+    int r = orig_proc_pidpath ? orig_proc_pidpath(pid, buffer, buffersize) : 0;
+    if (r > 0 && buffer && core_objc_is_hidden_image_path((const char *)buffer)) {
+        memset(buffer, 0, buffersize);
+        errno = ESRCH;
+        return 0;
+    }
+    return r;
+}
+
+static int hook_proc_regionfilename(int pid, uint64_t address, void *buffer, uint32_t buffersize) {
+    int r = orig_proc_regionfilename ? orig_proc_regionfilename(pid, address, buffer, buffersize) : 0;
+    if (r > 0 && buffer && core_objc_is_hidden_image_path((const char *)buffer)) {
+        ((char *)buffer)[0] = '\0';
+        return 0;
+    }
+    return r;
+}
+
+static bool addr_is_hidden_image(const void *fn) {
+    if (!fn || !orig_dladdr) return false;
+    Dl_info di;
+    if (orig_dladdr(fn, &di) != 0 && di.dli_fname) {
+        return core_objc_is_hidden_image_path(di.dli_fname);
+    }
+    return false;
+}
+
+static int hook_sigaction(int sig, const struct sigaction *act, struct sigaction *oact) {
+    int r = orig_sigaction(sig, act, oact);
+    if (r == 0 && oact) {
+        const void *prev = (oact->sa_flags & SA_SIGINFO)
+                               ? (const void *)oact->sa_sigaction
+                               : (const void *)oact->sa_handler;
+        if (prev != (const void *)SIG_DFL && prev != (const void *)SIG_IGN &&
+            prev != (const void *)SIG_ERR && addr_is_hidden_image(prev)) {
+            oact->sa_handler = SIG_DFL;
+            oact->sa_flags = 0;
+            memset(&oact->sa_mask, 0, sizeof(oact->sa_mask));
+        }
+    }
+    return r;
+}
+
+static void (*hook_signal(int sig, void (*func)(int)))(int) {
+    void (*prev)(int) = orig_signal(sig, func);
+    if (prev != SIG_DFL && prev != SIG_IGN && prev != SIG_ERR &&
+        addr_is_hidden_image((const void *)prev)) {
+        return SIG_DFL;
+    }
+    return prev;
+}
+
+static bool sec_is_own_executable(const void *code) {
+    if (!code || !orig_SecCodeCopyPath) return false;
+    CFURLRef url = NULL;
+    if (orig_SecCodeCopyPath(code, 0, &url) != 0 || !url) return false;
+    char raw[1024];
+    bool own = false;
+    if (CFURLGetFileSystemRepresentation(url, true, (UInt8 *)raw, sizeof(raw))) {
+        char canon[1024];
+        const char *p = (orig_realpath && orig_realpath(raw, canon)) ? canon : raw;
+        if (g_own_exec_path[0] && strcmp(p, g_own_exec_path) == 0) own = true;
+        else if (g_own_bundle_path[0] && strcmp(p, g_own_bundle_path) == 0) own = true;
+    }
+    CFRelease(url);
+    return own;
+}
+
+static int32_t hook_SecCodeCheckValidity(const void *code, uint32_t flags, const void *req) {
+    int32_t rc = orig_SecCodeCheckValidity(code, flags, req);
+    if (rc != 0 && sec_is_own_executable(code)) {
+        log_event("SPOOF_SEC_VALID", "SecCodeCheckValidity");
+        return 0;
+    }
+    return rc;
+}
+
+static int32_t hook_SecStaticCodeCheckValidity(const void *code, uint32_t flags, const void *req) {
+    int32_t rc = orig_SecStaticCodeCheckValidity(code, flags, req);
+    if (rc != 0 && sec_is_own_executable(code)) {
+        log_event("SPOOF_SEC_VALID", "SecStaticCodeCheckValidity");
+        return 0;
+    }
+    return rc;
+}
+
+static int32_t hook_SecStaticCodeCheckValidityWithErrors(const void *code, uint32_t flags,
+                                                         const void *req, CFErrorRef *errors) {
+    int32_t rc = orig_SecStaticCodeCheckValidityWithErrors(code, flags, req, errors);
+    if (rc != 0 && sec_is_own_executable(code)) {
+        log_event("SPOOF_SEC_VALID", "SecStaticCodeCheckValidityWithErrors");
+        if (errors && *errors) {
+            CFRelease(*errors);
+            *errors = NULL;
+        }
+        return 0;
+    }
+    return rc;
+}
+
+#define CORE_DYLD_MAX_INFOS 2048
+#define CORE_DYLD_MAX_UUIDS 512
+static pthread_mutex_t g_dyld_sync_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct dyld_all_image_infos *g_all_infos = NULL;
+static size_t g_all_infos_sz = 0;
+static struct dyld_all_image_infos *g_dyld_mirror = NULL;
+static struct dyld_image_info g_filt_infos[2][CORE_DYLD_MAX_INFOS];
+static struct dyld_uuid_info g_filt_uuids[2][CORE_DYLD_MAX_UUIDS];
+static int g_filt_buf_idx = 0;
+
+static bool contains_addr(const uintptr_t *arr, size_t cnt, uintptr_t v) {
+    for (size_t i = 0; i < cnt; i++) {
+        if (arr[i] == v) return true;
+    }
+    return false;
+}
+
+void core_dyld_sync_all_image_infos(void) {
+    if (!orig_task_info) return;
+    if (orig_access && orig_access("/tmp/cn_skip_dyld_infos", F_OK) == 0) return;
+
+    pthread_mutex_lock(&g_dyld_sync_lock);
+    if (!g_all_infos) {
+        task_dyld_info_data_t ti;
+        mach_msg_type_number_t cnt = TASK_DYLD_INFO_COUNT;
+        if (orig_task_info(mach_task_self(), TASK_DYLD_INFO, (task_info_t)&ti, &cnt) == KERN_SUCCESS &&
+            cnt >= TASK_DYLD_INFO_COUNT &&
+            ti.all_image_info_addr >= 0x100000000ULL &&
+            ti.all_image_info_size >= sizeof(uint32_t) * 4) {
+            g_all_infos = (struct dyld_all_image_infos *)(uintptr_t)ti.all_image_info_addr;
+            g_all_infos_sz = (size_t)ti.all_image_info_size;
+        }
+    }
+
+    struct dyld_all_image_infos *ai = g_all_infos;
+    if (!ai || !ai->infoArray || ai->infoArrayCount == 0) {
+        pthread_mutex_unlock(&g_dyld_sync_lock);
+        return;
+    }
+
+    /* Rebuild only when dyld has not already pointed to our filtered array. */
+    if (ai->infoArray != g_filt_infos[0] && ai->infoArray != g_filt_infos[1]) {
+        uint32_t raw_cnt = ai->infoArrayCount;
+        if (raw_cnt <= CORE_DYLD_MAX_INFOS) {
+            int next_idx = 1 - g_filt_buf_idx;
+            const struct dyld_image_info *src = ai->infoArray;
+            uintptr_t hidden_addrs[32];
+            size_t n_hidden = 0;
+            uint32_t kept = 0;
+
+            for (uint32_t i = 0; i < raw_cnt; i++) {
+                if (src[i].imageFilePath && core_objc_is_hidden_image_path(src[i].imageFilePath)) {
+                    if (n_hidden < 32) {
+                        hidden_addrs[n_hidden++] = ((uintptr_t)src[i].imageLoadAddress) & 0x7fffffffffULL;
+                    }
+                    continue;
+                }
+                g_filt_infos[next_idx][kept++] = src[i];
+            }
+
+            uint32_t kept_u = 0;
+            if (ai->uuidArray && ai->uuidArrayCount > 0 && ai->uuidArrayCount <= CORE_DYLD_MAX_UUIDS) {
+                const struct dyld_uuid_info *usrc = ai->uuidArray;
+                for (uintptr_t i = 0; i < ai->uuidArrayCount; i++) {
+                    uintptr_t la = ((uintptr_t)usrc[i].imageLoadAddress) & 0x7fffffffffULL;
+                    if (contains_addr(hidden_addrs, n_hidden, la)) continue;
+                    g_filt_uuids[next_idx][kept_u++] = usrc[i];
+                }
+            }
+
+            g_filt_buf_idx = next_idx;
+            if (!g_dyld_mirror) {
+                vm_address_t ma = 0;
+                if (vm_allocate(mach_task_self(), &ma, (vm_size_t)vm_page_size, VM_FLAGS_ANYWHERE) == KERN_SUCCESS) {
+                    g_dyld_mirror = (struct dyld_all_image_infos *)(uintptr_t)ma;
+                }
+            }
+            if (g_dyld_mirror) {
+                size_t cp_sz = (g_all_infos_sz > 0 && g_all_infos_sz < sizeof(*g_dyld_mirror))
+                                   ? g_all_infos_sz
+                                   : sizeof(*g_dyld_mirror);
+                memset(g_dyld_mirror, 0, sizeof(*g_dyld_mirror));
+                memcpy(g_dyld_mirror, ai, cp_sz);
+                g_dyld_mirror->infoArrayCount = kept;
+                g_dyld_mirror->infoArray = g_filt_infos[next_idx];
+                if (ai->uuidArray) {
+                    g_dyld_mirror->uuidArrayCount = kept_u;
+                    g_dyld_mirror->uuidArray = kept_u ? g_filt_uuids[next_idx] : NULL;
+                }
+                g_dyld_mirror->dyldAllImageInfosAddress = g_dyld_mirror;
+                if (g_dyld_mirror->version >= 16) {
+                    g_dyld_mirror->compact_dyld_image_info_addr = 0;
+                    g_dyld_mirror->compact_dyld_image_info_size = 0;
+                }
+            }
+
+            mach_vm_size_t psz = (mach_vm_size_t)vm_page_size;
+            vm_address_t page = (vm_address_t)((uintptr_t)ai & ~(uintptr_t)(psz - 1));
+            vm_region_basic_info_data_64_t rinfo;
+            mach_msg_type_number_t rcnt = VM_REGION_BASIC_INFO_COUNT_64;
+            vm_address_t rbase = page;
+            vm_size_t rsz = 0;
+            mach_port_t obj = MACH_PORT_NULL;
+            vm_prot_t restore_prot = VM_PROT_READ;
+            if (vm_region_64(mach_task_self(), &rbase, &rsz, VM_REGION_BASIC_INFO_64,
+                             (vm_region_info_t)&rinfo, &rcnt, &obj) == KERN_SUCCESS) {
+                restore_prot = rinfo.protection;
+                if (obj != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), obj);
+            }
+            if (g_vmg) core_vm_guard_enter_internal(g_vmg);
+            if (vm_protect(mach_task_self(), page, (vm_size_t)psz, FALSE, VM_PROT_READ | VM_PROT_WRITE) == KERN_SUCCESS) {
+                ai->infoArrayCount = kept;
+                ai->infoArray = g_filt_infos[next_idx];
+                if (ai->uuidArray) {
+                    ai->uuidArrayCount = kept_u;
+                    ai->uuidArray = kept_u ? g_filt_uuids[next_idx] : NULL;
+                }
+                if (ai->version >= 16) {
+                    ai->compact_dyld_image_info_addr = 0;
+                    ai->compact_dyld_image_info_size = 0;
+                }
+                vm_protect(mach_task_self(), page, (vm_size_t)psz, FALSE, restore_prot);
+            }
+            if (g_vmg) core_vm_guard_leave_internal(g_vmg);
+        }
+    }
+    pthread_mutex_unlock(&g_dyld_sync_lock);
+}
+
+static kern_return_t hook_task_info(task_name_t target_task, task_flavor_t flavor,
+                                    task_info_t task_info_out, mach_msg_type_number_t *task_info_count) {
+    kern_return_t kr = orig_task_info(target_task, flavor, task_info_out, task_info_count);
+    if (kr == KERN_SUCCESS && flavor == TASK_DYLD_INFO && target_task == mach_task_self() &&
+        task_info_out && task_info_count && *task_info_count >= TASK_DYLD_INFO_COUNT &&
+        g_dyld_mirror && g_dyld_mirror->infoArray != NULL) {
+        task_dyld_info_data_t *td = (task_dyld_info_data_t *)task_info_out;
+        td->all_image_info_addr = (mach_vm_address_t)(uintptr_t)g_dyld_mirror;
+    }
+    return kr;
+}
+
+static kern_return_t hook_task_set_exception_ports(task_t task,
+                                                   exception_mask_t exception_mask,
+                                                   mach_port_t new_port,
+                                                   exception_behavior_t behavior,
+                                                   thread_state_flavor_t new_flavor) {
+    if (task == mach_task_self() &&
+        (exception_mask & EXC_MASK_BREAKPOINT) &&
+        is_caller_external((uintptr_t)__builtin_return_address(0)) &&
+        core_svc_hw_active()) {
+        exception_mask_t filtered = exception_mask & ~(exception_mask_t)EXC_MASK_BREAKPOINT;
+        log_event("EXC_PORT_KEEP", "task_set_exception_ports");
+        if (filtered == 0) return KERN_SUCCESS;
+        exception_mask = filtered;
+    }
+    return orig_task_set_exception_ports(task, exception_mask, new_port, behavior, new_flavor);
+}
+
+static kern_return_t hook_task_swap_exception_ports(task_t task,
+                                                    exception_mask_t exception_mask,
+                                                    mach_port_t new_port,
+                                                    exception_behavior_t behavior,
+                                                    thread_state_flavor_t new_flavor,
+                                                    exception_mask_array_t masks,
+                                                    mach_msg_type_number_t *masksCnt,
+                                                    exception_handler_array_t old_handlers,
+                                                    exception_behavior_array_t old_behaviors,
+                                                    exception_flavor_array_t old_flavors) {
+    if (task == mach_task_self() &&
+        (exception_mask & EXC_MASK_BREAKPOINT) &&
+        is_caller_external((uintptr_t)__builtin_return_address(0)) &&
+        core_svc_hw_active()) {
+        exception_mask_t filtered = exception_mask & ~(exception_mask_t)EXC_MASK_BREAKPOINT;
+        log_event("EXC_PORT_KEEP", "task_swap_exception_ports");
+        if (filtered == 0) {
+            if (masksCnt) *masksCnt = 0;
+            return KERN_SUCCESS;
+        }
+        exception_mask = filtered;
+    }
+    return orig_task_swap_exception_ports(task, exception_mask, new_port, behavior, new_flavor,
+                                          masks, masksCnt, old_handlers, old_behaviors, old_flavors);
+}
+
+static int hook___mac_syscall(const char *policy, int call, void *arg) {
+    if (policy && strcmp(policy, "Sandbox") == 0 && call == 2 &&
+        (uintptr_t)arg >= 0x100000000ULL) {
+        const uint64_t *blk = (const uint64_t *)arg;
+        const char *op = (blk[2] >= 0x100000000ULL) ? (const char *)(uintptr_t)blk[2] : NULL;
+        const char *path = (blk[4] >= 0x100000000ULL) ? (const char *)(uintptr_t)blk[4] : NULL;
+        if (op && strcmp(op, "file-test-existence") == 0 && path && core_path_is_restricted(path)) {
+            if (blk[0] >= 0x100000000ULL) {
+                uint32_t *res = (uint32_t *)(uintptr_t)blk[0];
+                *res = ENOENT;
+            }
+            log_event("BLOCK_MAC_SYSCALL", path);
+            return 0;
+        }
+    }
+    return orig___mac_syscall ? orig___mac_syscall(policy, call, arg) : -1;
+}
+
+static Class hook_objc_getClass(const char *name) {
+    Class c = orig_objc_getClass(name);
+    return (c && core_objc_is_hidden_class(c)) ? Nil : c;
+}
+
+static Class hook_objc_lookUpClass(const char *name) {
+    Class c = orig_objc_lookUpClass(name);
+    return (c && core_objc_is_hidden_class(c)) ? Nil : c;
+}
+
+static Class hook_objc_getMetaClass(const char *name) {
+    Class c = orig_objc_getMetaClass(name);
+    return (c && core_objc_is_hidden_class(c)) ? Nil : c;
+}
+
+static Class hook_NSClassFromString(NSString *name) {
+    Class c = orig_NSClassFromString(name);
+    return (c && core_objc_is_hidden_class(c)) ? Nil : c;
+}
+
+static void hook_dyld_register_func_for_add_image(core_add_image_cb_t func) {
+    if (!orig_dyld_register_func_for_add_image || !func) return;
+    uint32_t idx = __atomic_fetch_add(&g_add_img_cb_count, 1, __ATOMIC_RELAXED);
+    if (idx < CORE_MAX_ADD_IMG_CBS) {
+        g_add_img_cbs[idx] = func;
+        orig_dyld_register_func_for_add_image(g_add_img_proxies[idx]);
+    } else {
+        orig_dyld_register_func_for_add_image(func);
+    }
+}
+
+typedef struct {
+    const char *raw_sym;
+    void *replacement;
+    uintptr_t orig_addr;
+} core_rebind_entry_t;
+
+static void *hook_dlsym(void *handle, const char *symbol);
+static int hook_dladdr(const void *addr, Dl_info *info);
+
+static const core_rebind_entry_t *get_rebind_table(size_t *out_cnt) {
+    static core_rebind_entry_t tbl[128];
+    static size_t s_cnt = 0;
+    static bool ready = false;
+    if (!ready) {
+        size_t i = 0;
+#define ADD_RB(sym, repl, orig) do { \
+    if (i < (sizeof(tbl) / sizeof(tbl[0]))) { \
+        tbl[i++] = (core_rebind_entry_t){ (sym), (orig) ? (void *)(repl) : NULL, (uintptr_t)(orig) & 0x7fffffffffULL }; \
+    } \
+} while (0)
+        ADD_RB("_access", hook_access, orig_access);
+        ADD_RB("_stat", hook_stat, orig_stat);
+        ADD_RB("_lstat", hook_lstat, orig_lstat);
+        ADD_RB("_open", hook_open, orig_open);
+        ADD_RB("_openat", hook_openat, orig_openat);
+        bool skip_ff = (raw_access("/tmp/cn_skip_ff", F_OK) == 0);
+        tbl[i++] = (core_rebind_entry_t){ "_fopen", skip_ff ? NULL : (void *)hook_fopen, (uintptr_t)orig_fopen & 0x7fffffffffULL };
+        tbl[i++] = (core_rebind_entry_t){ "_opendir", skip_ff ? NULL : (void *)hook_opendir, (uintptr_t)orig_opendir & 0x7fffffffffULL };
+        tbl[i++] = (core_rebind_entry_t){ "___opendir2", skip_ff ? NULL : (void *)hook___opendir2, (uintptr_t)orig___opendir2 & 0x7fffffffffULL };
+        tbl[i++] = (core_rebind_entry_t){ "_readlink", skip_ff ? NULL : (void *)hook_readlink, (uintptr_t)orig_readlink & 0x7fffffffffULL };
+        tbl[i++] = (core_rebind_entry_t){ "_fork", skip_ff ? NULL : (void *)hook_fork, (uintptr_t)orig_fork & 0x7fffffffffULL };
+        ADD_RB("_faccessat", hook_faccessat, orig_faccessat);
+        ADD_RB("_unmount", hook_unmount, orig_unmount);
+        ADD_RB("_pathconf", hook_pathconf, orig_pathconf);
+        ADD_RB("_utimes", hook_utimes, orig_utimes);
+        ADD_RB("_realpath$DARWIN_EXTSN", hook_realpath, orig_realpath);
+        ADD_RB("_getfsstat", hook_getfsstat, orig_getfsstat);
+        ADD_RB("_getfsstat64", hook_getfsstat64, orig_getfsstat64);
+        ADD_RB("_getmntinfo", hook_getmntinfo, orig_getmntinfo);
+        ADD_RB("_getmntinfo$INODE64", hook_getmntinfo64, orig_getmntinfo64);
+        ADD_RB("_getmntinfo64", hook_getmntinfo64, orig_getmntinfo64);
+        ADD_RB("_statfs", hook_statfs, orig_statfs);
+        ADD_RB("_statfs64", hook_statfs64, orig_statfs64);
+        ADD_RB("_sysctl", hook_sysctl, orig_sysctl);
+        ADD_RB("___sysctl", hook_sysctl, orig_sysctl);
+        ADD_RB("_sysctlbyname", hook_sysctlbyname, orig_sysctlbyname);
+        ADD_RB("_vm_protect", hook_vm_protect, orig_vm_protect);
+        ADD_RB("_vm_region_64", hook_vm_region_64, orig_vm_region_64);
+        ADD_RB("_vm_region_recurse_64", hook_vm_region_recurse_64, orig_vm_region_recurse_64);
+        ADD_RB("_mach_vm_region", hook_mach_vm_region, orig_mach_vm_region);
+        ADD_RB("_mach_vm_region_recurse", hook_mach_vm_region_recurse, orig_mach_vm_region_recurse);
+        ADD_RB("_mprotect", hook_mprotect, orig_mprotect);
+        ADD_RB("_dlsym", hook_dlsym, orig_dlsym);
+        ADD_RB("_dladdr", hook_dladdr, orig_dladdr);
+        ADD_RB("_xpc_pipe_routine", hook_xpc_pipe_routine, orig_xpc_pipe_routine);
+        ADD_RB("_xpc_pipe_routine_with_flags", hook_xpc_pipe_routine_with_flags, orig_xpc_pipe_routine_with_flags);
+        ADD_RB("__dyld_image_count", hook_dyld_image_count, orig_dyld_image_count);
+        ADD_RB("__dyld_get_image_name", hook_dyld_get_image_name, orig_dyld_get_image_name);
+        ADD_RB("__dyld_get_image_header", hook_dyld_get_image_header, orig_dyld_get_image_header);
+        ADD_RB("__dyld_get_image_vmaddr_slide", hook_dyld_get_image_vmaddr_slide, orig_dyld_get_image_vmaddr_slide);
+        bool skip_ai = (raw_access("/tmp/cn_skip_addimg", F_OK) == 0);
+        tbl[i++] = (core_rebind_entry_t){ "__dyld_register_func_for_add_image", skip_ai ? NULL : (void *)hook_dyld_register_func_for_add_image, (uintptr_t)orig_dyld_register_func_for_add_image & 0x7fffffffffULL };
+        ADD_RB("_getenv", hook_getenv, orig_getenv);
+        ADD_RB("_UIApplicationMain", hook_UIApplicationMain, orig_UIApplicationMain);
+        ADD_RB("_exit", hook_exit, orig_exit);
+        ADD_RB("__exit", hook__exit, orig__exit);
+        ADD_RB("_abort", hook_abort, orig_abort);
+        ADD_RB("_abort_with_payload", hook_abort_with_payload, orig_abort_with_payload);
+
+        /* Batch 2: Anti-debug, Mach/Bootstrap/XPC, Sandbox, Libproc, Security, ObjC runtime */
+        ADD_RB("_ptrace", hook_ptrace, orig_ptrace);
+        ADD_RB("_getppid", hook_getppid, orig_getppid);
+        ADD_RB("_csops", hook_csops, orig_csops);
+        ADD_RB("_csops_audittoken", hook_csops_audittoken, orig_csops_audittoken);
+        ADD_RB("_sandbox_check", hook_sandbox_check, orig_sandbox_check);
+        ADD_RB("_sandbox_check_by_audit_token", hook_sandbox_check_by_audit_token, orig_sandbox_check_by_audit_token);
+        ADD_RB("_bootstrap_look_up", hook_bootstrap_look_up, orig_bootstrap_look_up);
+        ADD_RB("_bootstrap_look_up2", hook_bootstrap_look_up2, orig_bootstrap_look_up2);
+        ADD_RB("_bootstrap_look_up3", hook_bootstrap_look_up3, orig_bootstrap_look_up3);
+        ADD_RB("_bootstrap_check_in", hook_bootstrap_check_in, orig_bootstrap_check_in);
+        ADD_RB("_bootstrap_check_in2", hook_bootstrap_check_in2, orig_bootstrap_check_in2);
+        ADD_RB("_mach_msg", hook_mach_msg, orig_mach_msg);
+        ADD_RB("_xpc_connection_create_mach_service", hook_xpc_connection_create_mach_service, orig_xpc_connection_create_mach_service);
+        ADD_RB("_xpc_connection_activate", hook_xpc_connection_activate, orig_xpc_connection_activate);
+        ADD_RB("_xpc_connection_resume", hook_xpc_connection_resume, orig_xpc_connection_resume);
+        ADD_RB("_xpc_connection_cancel", hook_xpc_connection_cancel, orig_xpc_connection_cancel);
+        ADD_RB("_task_for_pid", hook_task_for_pid, orig_task_for_pid);
+        ADD_RB("_host_get_special_port", hook_host_get_special_port, orig_host_get_special_port);
+        ADD_RB("_task_get_special_port", hook_task_get_special_port, orig_task_get_special_port);
+        ADD_RB("_proc_pidinfo", hook_proc_pidinfo, orig_proc_pidinfo);
+        ADD_RB("_proc_pidpath", hook_proc_pidpath, orig_proc_pidpath);
+        ADD_RB("_proc_regionfilename", hook_proc_regionfilename, orig_proc_regionfilename);
+        ADD_RB("_sigaction", hook_sigaction, orig_sigaction);
+        ADD_RB("_signal", hook_signal, orig_signal);
+        ADD_RB("_SecCodeCheckValidity", hook_SecCodeCheckValidity, orig_SecCodeCheckValidity);
+        ADD_RB("_SecStaticCodeCheckValidity", hook_SecStaticCodeCheckValidity, orig_SecStaticCodeCheckValidity);
+        ADD_RB("_SecStaticCodeCheckValidityWithErrors", hook_SecStaticCodeCheckValidityWithErrors, orig_SecStaticCodeCheckValidityWithErrors);
+        ADD_RB("_task_info", hook_task_info, orig_task_info);
+        ADD_RB("_task_set_exception_ports", hook_task_set_exception_ports, orig_task_set_exception_ports);
+        ADD_RB("_task_swap_exception_ports", hook_task_swap_exception_ports, orig_task_swap_exception_ports);
+        ADD_RB("___mac_syscall", hook___mac_syscall, orig___mac_syscall);
+        ADD_RB("_objc_getClass", hook_objc_getClass, orig_objc_getClass);
+        ADD_RB("_objc_lookUpClass", hook_objc_lookUpClass, orig_objc_lookUpClass);
+        ADD_RB("_objc_getMetaClass", hook_objc_getMetaClass, orig_objc_getMetaClass);
+        ADD_RB("_NSClassFromString", hook_NSClassFromString, orig_NSClassFromString);
+#undef ADD_RB
+        s_cnt = i;
+        ready = true;
+    }
+    *out_cnt = s_cnt;
+    return tbl;
+}
+
+static void *hook_dlsym(void *handle, const char *symbol) {
+    void *res = orig_dlsym(handle, symbol);
+    uintptr_t caller = (uintptr_t)__builtin_return_address(0);
+    if (!res || !symbol || !is_caller_external(caller)) {
+        return res;
+    }
+    if (raw_access("/tmp/cn_trace_dlsym", F_OK) == 0) {
+        Dl_info cdi;
+        if (orig_dladdr && orig_dladdr((const void *)caller, &cdi) && cdi.dli_fname &&
+            (strstr(cdi.dli_fname, ".app/") != NULL || strstr(cdi.dli_fname, ".framework/") != NULL)) {
+            log_event("DLSYM_APP", symbol);
+            core_next_flush_diag_now();
+        }
+    }
+    if (g_ps) {
+        const core_stealth_sym_t *st = core_pointer_stealth_lookup_name(g_ps, symbol);
+        if (st) return (void *)st->hook_addr;
+    }
+    return res;
+}
+
+static int hook_dladdr(const void *addr, Dl_info *info) {
+    if (addr && g_ps && g_prof.dlsym_stealth) {
+        const core_stealth_sym_t *st = core_pointer_stealth_lookup_hook(g_ps, (uintptr_t)addr);
+        if (st) {
+            int r = orig_dladdr(addr, info);
+            if (r != 0 && info) {
+                info->dli_fname = st->spoof_fname;
+                info->dli_fbase = (void *)st->spoof_fbase;
+                info->dli_sname = st->sym_name;
+                info->dli_saddr = (void *)st->orig_addr;
+            }
+            return r;
+        }
+        const void *sw_orig = core_objc_lookup_orig_imp(addr);
+        if (sw_orig) {
+            return orig_dladdr(sw_orig, info);
+        }
+    }
+    int r = orig_dladdr(addr, info);
+    if (r != 0 && info && info->dli_fname && core_objc_is_hidden_image_path(info->dli_fname)) {
+        memset(info, 0, sizeof(*info));
+        return 0;
+    }
+    return r;
+}
+
+static void register_stealth_sym(const char *name, void *orig_ptr, void *hook_ptr) {
+    if (!g_ps || !orig_ptr || !hook_ptr || !orig_dladdr) return;
+    Dl_info di;
+    if (orig_dladdr(orig_ptr, &di) && di.dli_fname) {
+        core_pointer_stealth_register(g_ps, name, (uintptr_t)orig_ptr,
+                                      (uintptr_t)hook_ptr, di.dli_fname, (uintptr_t)di.dli_fbase);
+    }
+}
+
+void core_hooks_init(const core_profile_t *profile,
+                     core_vm_guard_t *vm_guard,
+                     core_sysctl_tracker_t *sysctl_tracker,
+                     core_pointer_stealth_t *ptr_stealth,
+                     core_diag_ring_t *diag_ring,
+                     const void *self_mh) {
+    g_prof = *profile;
+    g_vmg = vm_guard;
+    g_sct = sysctl_tracker;
+    g_ps = ptr_stealth;
+    g_diag = diag_ring;
+
+    if (self_mh) {
+        core_rebind_image_t simg;
+        core_rebind_parse_image(&simg, self_mh);
+        for (uint32_t i = 0; i < simg.nseg; i++) {
+            if (strncmp(simg.seg[i]->segname, "__TEXT", 6) == 0) {
+                g_self_start = (uintptr_t)((intptr_t)simg.seg[i]->vmaddr + (intptr_t)simg.slide);
+                g_self_end = g_self_start + (uintptr_t)simg.seg[i]->vmsize;
+                break;
+            }
+        }
+    }
+
+    orig_dlsym = dlsym;
+    orig_dladdr = dladdr;
+    orig_access = access;
+    orig_stat = stat;
+    orig_lstat = lstat;
+    orig_open = open;
+    orig_openat = openat;
+    orig_realpath = (char *(*)(const char *, char *))orig_dlsym(RTLD_DEFAULT, "realpath$DARWIN_EXTSN");
+    if (!orig_realpath) orig_realpath = realpath;
+    orig_getfsstat = getfsstat;
+    orig_getfsstat64 = (int (*)(void *, int, int))orig_dlsym(RTLD_DEFAULT, "getfsstat64");
+    orig_getmntinfo = (int (*)(struct statfs **, int))orig_dlsym(RTLD_DEFAULT, "getmntinfo");
+    orig_getmntinfo64 = (int (*)(struct statfs **, int))orig_dlsym(RTLD_DEFAULT, "getmntinfo$INODE64");
+    if (!orig_getmntinfo64) {
+        orig_getmntinfo64 = (int (*)(struct statfs **, int))orig_dlsym(RTLD_DEFAULT, "getmntinfo64");
+    }
+    orig_statfs = statfs;
+    orig_statfs64 = (int (*)(const char *, void *))orig_dlsym(RTLD_DEFAULT, "statfs64");
+    orig_sysctl = sysctl;
+    orig_sysctlbyname = sysctlbyname;
+    orig_vm_protect = vm_protect;
+    orig_vm_region_64 = (kern_return_t (*)(vm_map_read_t, vm_address_t *, vm_size_t *,
+                                           vm_region_flavor_t, vm_region_info_t,
+                                           mach_msg_type_number_t *, mach_port_t *))orig_dlsym(RTLD_DEFAULT, "vm_region_64");
+    orig_vm_region_recurse_64 = (kern_return_t (*)(vm_map_read_t, vm_address_t *, vm_size_t *,
+                                                   natural_t *, vm_region_recurse_info_t,
+                                                   mach_msg_type_number_t *))orig_dlsym(RTLD_DEFAULT, "vm_region_recurse_64");
+    orig_mach_vm_region = (kern_return_t (*)(vm_map_read_t, mach_vm_address_t *, mach_vm_size_t *,
+                                             vm_region_flavor_t, vm_region_info_t,
+                                             mach_msg_type_number_t *, mach_port_t *))orig_dlsym(RTLD_DEFAULT, "mach_vm_region");
+    orig_mach_vm_region_recurse = (kern_return_t (*)(vm_map_read_t, mach_vm_address_t *, mach_vm_size_t *,
+                                                     natural_t *, vm_region_recurse_info_t,
+                                                     mach_msg_type_number_t *))orig_dlsym(RTLD_DEFAULT, "mach_vm_region_recurse");
+    orig_mprotect = mprotect;
+    orig_xpc_pipe_routine = (int (*)(void *, void *, void **))orig_dlsym(RTLD_DEFAULT, "xpc_pipe_routine");
+    orig_xpc_pipe_routine_with_flags = (int (*)(void *, void *, void **, uint32_t))orig_dlsym(RTLD_DEFAULT, "xpc_pipe_routine_with_flags");
+    orig_dyld_image_count = _dyld_image_count;
+    orig_dyld_get_image_name = _dyld_get_image_name;
+    orig_dyld_get_image_header = _dyld_get_image_header;
+    orig_dyld_get_image_vmaddr_slide = _dyld_get_image_vmaddr_slide;
+    orig_dyld_register_func_for_add_image = _dyld_register_func_for_add_image;
+    orig_getenv = getenv;
+    orig_fork = (pid_t (*)(void))orig_dlsym(RTLD_DEFAULT, "fork");
+    orig_fopen = fopen;
+    orig_opendir = (void *(*)(const char *))orig_dlsym(RTLD_DEFAULT, "opendir");
+    orig___opendir2 = (void *(*)(const char *, int))orig_dlsym(RTLD_DEFAULT, "__opendir2");
+    orig_readlink = readlink;
+    orig_faccessat = (int (*)(int, const char *, int, int))orig_dlsym(RTLD_DEFAULT, "faccessat");
+    orig_unmount = (int (*)(const char *, int))orig_dlsym(RTLD_DEFAULT, "unmount");
+    orig_pathconf = (long (*)(const char *, int))orig_dlsym(RTLD_DEFAULT, "pathconf");
+    orig_utimes = (int (*)(const char *, const struct timeval *))orig_dlsym(RTLD_DEFAULT, "utimes");
+    orig_exit = (void (*)(int))orig_dlsym(RTLD_DEFAULT, "exit");
+    orig__exit = (void (*)(int))orig_dlsym(RTLD_DEFAULT, "_exit");
+    orig_abort = (void (*)(void))orig_dlsym(RTLD_DEFAULT, "abort");
+    orig_abort_with_payload = (void (*)(uint32_t, uint64_t, void *, uint32_t, const char *, uint64_t))orig_dlsym(RTLD_DEFAULT, "abort_with_payload");
+    orig_UIApplicationMain = (int (*)(int, char **, void *, void *))orig_dlsym(RTLD_DEFAULT, "UIApplicationMain");
+    orig_ptrace = (int (*)(int, pid_t, char *, int))orig_dlsym(RTLD_DEFAULT, "ptrace");
+    orig_getppid = getppid;
+    orig_csops = (int (*)(pid_t, unsigned int, void *, size_t))orig_dlsym(RTLD_DEFAULT, "csops");
+    orig_csops_audittoken = (int (*)(pid_t, unsigned int, void *, size_t, void *))orig_dlsym(RTLD_DEFAULT, "csops_audittoken");
+    orig_sandbox_check = (int (*)(pid_t, const char *, int, ...))orig_dlsym(RTLD_DEFAULT, "sandbox_check");
+    orig_sandbox_check_by_audit_token = (int (*)(audit_token_t, const char *, int, ...))orig_dlsym(RTLD_DEFAULT, "sandbox_check_by_audit_token");
+    orig_bootstrap_look_up = (int (*)(mach_port_t, const char *, mach_port_t *))orig_dlsym(RTLD_DEFAULT, "bootstrap_look_up");
+    orig_bootstrap_look_up2 = (int (*)(mach_port_t, const char *, mach_port_t *, pid_t, uint64_t))orig_dlsym(RTLD_DEFAULT, "bootstrap_look_up2");
+    orig_bootstrap_look_up3 = (int (*)(mach_port_t, const char *, mach_port_t *, pid_t, const void *, uint64_t))orig_dlsym(RTLD_DEFAULT, "bootstrap_look_up3");
+    orig_bootstrap_check_in = (int (*)(mach_port_t, const char *, mach_port_t *))orig_dlsym(RTLD_DEFAULT, "bootstrap_check_in");
+    orig_bootstrap_check_in2 = (int (*)(mach_port_t, const char *, mach_port_t *, uint64_t))orig_dlsym(RTLD_DEFAULT, "bootstrap_check_in2");
+    orig_mach_msg = mach_msg;
+    orig_xpc_connection_create_mach_service = (void *(*)(const char *, void *, uint64_t))orig_dlsym(RTLD_DEFAULT, "xpc_connection_create_mach_service");
+    orig_xpc_connection_activate = (void (*)(void *))orig_dlsym(RTLD_DEFAULT, "xpc_connection_activate");
+    orig_xpc_connection_resume = (void (*)(void *))orig_dlsym(RTLD_DEFAULT, "xpc_connection_resume");
+    orig_xpc_connection_cancel = (void (*)(void *))orig_dlsym(RTLD_DEFAULT, "xpc_connection_cancel");
+    orig_task_for_pid = task_for_pid;
+    orig_host_get_special_port = host_get_special_port;
+    orig_task_get_special_port = task_get_special_port;
+    orig_proc_pidinfo = (int (*)(int, int, uint64_t, void *, int))orig_dlsym(RTLD_DEFAULT, "proc_pidinfo");
+    orig_proc_pidpath = (int (*)(int, void *, uint32_t))orig_dlsym(RTLD_DEFAULT, "proc_pidpath");
+    orig_proc_regionfilename = (int (*)(int, uint64_t, void *, uint32_t))orig_dlsym(RTLD_DEFAULT, "proc_regionfilename");
+    orig_sigaction = sigaction;
+    orig_signal = signal;
+    orig_SecCodeCheckValidity = (int32_t (*)(const void *, uint32_t, const void *))orig_dlsym(RTLD_DEFAULT, "SecCodeCheckValidity");
+    orig_SecStaticCodeCheckValidity = (int32_t (*)(const void *, uint32_t, const void *))orig_dlsym(RTLD_DEFAULT, "SecStaticCodeCheckValidity");
+    orig_SecStaticCodeCheckValidityWithErrors = (int32_t (*)(const void *, uint32_t, const void *, CFErrorRef *))orig_dlsym(RTLD_DEFAULT, "SecStaticCodeCheckValidityWithErrors");
+    orig_SecCodeCopyPath = (int32_t (*)(const void *, uint32_t, CFURLRef *))orig_dlsym(RTLD_DEFAULT, "SecCodeCopyPath");
+    orig_task_info = task_info;
+    orig_task_set_exception_ports = task_set_exception_ports;
+    orig_task_swap_exception_ports = task_swap_exception_ports;
+    orig___mac_syscall = (int (*)(const char *, int, void *))orig_dlsym(RTLD_DEFAULT, "__mac_syscall");
+    orig_objc_getClass = objc_getClass;
+    orig_objc_lookUpClass = objc_lookUpClass;
+    orig_objc_getMetaClass = objc_getMetaClass;
+    orig_NSClassFromString = NSClassFromString;
+    core_dyld_sync_all_image_infos();
+
+    {
+        char exe[1024];
+        uint32_t esz = sizeof(exe);
+        if (_NSGetExecutablePath(exe, &esz) == 0) {
+            if (!orig_realpath || !orig_realpath(exe, g_own_exec_path)) {
+                strlcpy(g_own_exec_path, exe, sizeof(g_own_exec_path));
+            }
+        }
+        NSString *bp = [[NSBundle mainBundle] bundlePath];
+        const char *bpu = bp ? [bp UTF8String] : NULL;
+        if (bpu && bpu[0]) {
+            if (!orig_realpath || !orig_realpath(bpu, g_own_bundle_path)) {
+                strlcpy(g_own_bundle_path, bpu, sizeof(g_own_bundle_path));
+            }
+        }
+    }
+
+    if (g_diag) {
+        char msg[64];
+        snprintf(msg, sizeof(msg), "UIAppMain=%p", (void *)orig_UIApplicationMain);
+        core_diag_ring_push(g_diag, msg);
+    }
+    xpc_dict_get_u64 = (uint64_t (*)(void *, const char *))orig_dlsym(RTLD_DEFAULT, "xpc_dictionary_get_uint64");
+    xpc_dict_create = (void *(*)(const char *const *, const void *const *, size_t))orig_dlsym(RTLD_DEFAULT, "xpc_dictionary_create");
+    xpc_dict_set_i64 = (void (*)(void *, const char *, int64_t))orig_dlsym(RTLD_DEFAULT, "xpc_dictionary_set_int64");
+
+    register_stealth_sym("access", (void *)orig_access, (void *)hook_access);
+    register_stealth_sym("stat", (void *)orig_stat, (void *)hook_stat);
+    register_stealth_sym("lstat", (void *)orig_lstat, (void *)hook_lstat);
+    register_stealth_sym("sysctl", (void *)orig_sysctl, (void *)hook_sysctl);
+    register_stealth_sym("sysctlbyname", (void *)orig_sysctlbyname, (void *)hook_sysctlbyname);
+    register_stealth_sym("vm_protect", (void *)orig_vm_protect, (void *)hook_vm_protect);
+    register_stealth_sym("vm_region_64", (void *)orig_vm_region_64, (void *)hook_vm_region_64);
+    register_stealth_sym("vm_region_recurse_64", (void *)orig_vm_region_recurse_64, (void *)hook_vm_region_recurse_64);
+    register_stealth_sym("mach_vm_region", (void *)orig_mach_vm_region, (void *)hook_mach_vm_region);
+    register_stealth_sym("mach_vm_region_recurse", (void *)orig_mach_vm_region_recurse, (void *)hook_mach_vm_region_recurse);
+    register_stealth_sym("xpc_pipe_routine_with_flags", (void *)orig_xpc_pipe_routine_with_flags, (void *)hook_xpc_pipe_routine_with_flags);
+    if (raw_access("/tmp/cn_skip_new_stealth", F_OK) != 0) {
+        register_stealth_sym("open", (void *)orig_open, (void *)hook_open);
+        register_stealth_sym("fopen", (void *)orig_fopen, (void *)hook_fopen);
+        register_stealth_sym("fork", (void *)orig_fork, (void *)hook_fork);
+        register_stealth_sym("faccessat", (void *)orig_faccessat, (void *)hook_faccessat);
+        register_stealth_sym("unmount", (void *)orig_unmount, (void *)hook_unmount);
+        register_stealth_sym("pathconf", (void *)orig_pathconf, (void *)hook_pathconf);
+        register_stealth_sym("utimes", (void *)orig_utimes, (void *)hook_utimes);
+        register_stealth_sym("syscall", orig_dlsym(RTLD_DEFAULT, "syscall"), (void *)hook_syscall);
+        register_stealth_sym("getfsstat", (void *)orig_getfsstat, (void *)hook_getfsstat);
+        register_stealth_sym("getfsstat64", (void *)orig_getfsstat64, (void *)hook_getfsstat64);
+        register_stealth_sym("getmntinfo", (void *)orig_getmntinfo, (void *)hook_getmntinfo);
+        register_stealth_sym("getmntinfo$INODE64", (void *)orig_getmntinfo64, (void *)hook_getmntinfo64);
+        register_stealth_sym("statfs", (void *)orig_statfs, (void *)hook_statfs);
+        register_stealth_sym("statfs64", (void *)orig_statfs64, (void *)hook_statfs64);
+        register_stealth_sym("readlink", (void *)orig_readlink, (void *)hook_readlink);
+        register_stealth_sym("realpath$DARWIN_EXTSN", (void *)orig_realpath, (void *)hook_realpath);
+        register_stealth_sym("mprotect", (void *)orig_mprotect, (void *)hook_mprotect);
+        register_stealth_sym("xpc_pipe_routine", (void *)orig_xpc_pipe_routine, (void *)hook_xpc_pipe_routine);
+        register_stealth_sym("getenv", (void *)orig_getenv, (void *)hook_getenv);
+        register_stealth_sym("_dyld_image_count", (void *)orig_dyld_image_count, (void *)hook_dyld_image_count);
+        register_stealth_sym("_dyld_get_image_name", (void *)orig_dyld_get_image_name, (void *)hook_dyld_get_image_name);
+        register_stealth_sym("_dyld_get_image_header", (void *)orig_dyld_get_image_header, (void *)hook_dyld_get_image_header);
+        register_stealth_sym("_dyld_get_image_vmaddr_slide", (void *)orig_dyld_get_image_vmaddr_slide, (void *)hook_dyld_get_image_vmaddr_slide);
+        register_stealth_sym("dladdr", (void *)orig_dladdr, (void *)hook_dladdr);
+        register_stealth_sym("__mac_syscall", (void *)orig___mac_syscall, (void *)hook___mac_syscall);
+        register_stealth_sym("ptrace", (void *)orig_ptrace, (void *)hook_ptrace);
+        register_stealth_sym("getppid", (void *)orig_getppid, (void *)hook_getppid);
+        register_stealth_sym("csops", (void *)orig_csops, (void *)hook_csops);
+        register_stealth_sym("csops_audittoken", (void *)orig_csops_audittoken, (void *)hook_csops_audittoken);
+        register_stealth_sym("sandbox_check", (void *)orig_sandbox_check, (void *)hook_sandbox_check);
+        register_stealth_sym("sandbox_check_by_audit_token", (void *)orig_sandbox_check_by_audit_token, (void *)hook_sandbox_check_by_audit_token);
+        register_stealth_sym("bootstrap_look_up", (void *)orig_bootstrap_look_up, (void *)hook_bootstrap_look_up);
+        register_stealth_sym("bootstrap_look_up2", (void *)orig_bootstrap_look_up2, (void *)hook_bootstrap_look_up2);
+        register_stealth_sym("bootstrap_look_up3", (void *)orig_bootstrap_look_up3, (void *)hook_bootstrap_look_up3);
+        register_stealth_sym("bootstrap_check_in", (void *)orig_bootstrap_check_in, (void *)hook_bootstrap_check_in);
+        register_stealth_sym("bootstrap_check_in2", (void *)orig_bootstrap_check_in2, (void *)hook_bootstrap_check_in2);
+        register_stealth_sym("mach_msg", (void *)orig_mach_msg, (void *)hook_mach_msg);
+        register_stealth_sym("xpc_connection_create_mach_service", (void *)orig_xpc_connection_create_mach_service, (void *)hook_xpc_connection_create_mach_service);
+        register_stealth_sym("task_for_pid", (void *)orig_task_for_pid, (void *)hook_task_for_pid);
+        register_stealth_sym("host_get_special_port", (void *)orig_host_get_special_port, (void *)hook_host_get_special_port);
+        register_stealth_sym("task_get_special_port", (void *)orig_task_get_special_port, (void *)hook_task_get_special_port);
+        register_stealth_sym("proc_pidinfo", (void *)orig_proc_pidinfo, (void *)hook_proc_pidinfo);
+        register_stealth_sym("proc_pidpath", (void *)orig_proc_pidpath, (void *)hook_proc_pidpath);
+        register_stealth_sym("proc_regionfilename", (void *)orig_proc_regionfilename, (void *)hook_proc_regionfilename);
+        register_stealth_sym("sigaction", (void *)orig_sigaction, (void *)hook_sigaction);
+        register_stealth_sym("signal", (void *)orig_signal, (void *)hook_signal);
+        register_stealth_sym("SecCodeCheckValidity", (void *)orig_SecCodeCheckValidity, (void *)hook_SecCodeCheckValidity);
+        register_stealth_sym("SecStaticCodeCheckValidity", (void *)orig_SecStaticCodeCheckValidity, (void *)hook_SecStaticCodeCheckValidity);
+        register_stealth_sym("SecStaticCodeCheckValidityWithErrors", (void *)orig_SecStaticCodeCheckValidityWithErrors, (void *)hook_SecStaticCodeCheckValidityWithErrors);
+        register_stealth_sym("task_info", (void *)orig_task_info, (void *)hook_task_info);
+        register_stealth_sym("task_set_exception_ports", (void *)orig_task_set_exception_ports, (void *)hook_task_set_exception_ports);
+        register_stealth_sym("task_swap_exception_ports", (void *)orig_task_swap_exception_ports, (void *)hook_task_swap_exception_ports);
+        register_stealth_sym("objc_getClass", (void *)orig_objc_getClass, (void *)hook_objc_getClass);
+        register_stealth_sym("objc_lookUpClass", (void *)orig_objc_lookUpClass, (void *)hook_objc_lookUpClass);
+        register_stealth_sym("objc_getMetaClass", (void *)orig_objc_getMetaClass, (void *)hook_objc_getMetaClass);
+        register_stealth_sym("NSClassFromString", (void *)orig_NSClassFromString, (void *)hook_NSClassFromString);
+    }
+}
+
+static void *lookup_rebind(const char *symbol, void *ctx) {
+    (void)ctx;
+    size_t cnt = 0;
+    const core_rebind_entry_t *tbl = get_rebind_table(&cnt);
+    for (size_t i = 0; i < cnt; i++) {
+        if (strcmp(tbl[i].raw_sym, symbol) == 0) {
+            return tbl[i].replacement;
+        }
+    }
+    return NULL;
+}
+
+static void *lookup_addr_rebind(uintptr_t resolved_addr, void *ctx) {
+    (void)ctx;
+    if (!resolved_addr) return NULL;
+    size_t cnt = 0;
+    const core_rebind_entry_t *tbl = get_rebind_table(&cnt);
+    for (size_t i = 0; i < cnt; i++) {
+        if (tbl[i].replacement && tbl[i].orig_addr != 0 && tbl[i].orig_addr == resolved_addr) {
+            return tbl[i].replacement;
+        }
+    }
+    return NULL;
+}
+
+static bool store_got_slot(uintptr_t slot, void *replacement, void *ctx) {
+    (void)ctx;
+    void **cell = (void **)slot;
+    if (*cell == replacement) return false;
+
+    vm_address_t page = (vm_address_t)(slot & ~(uintptr_t)0x3fffULL);
+    if (g_vmg) core_vm_guard_enter_internal(g_vmg);
+    kern_return_t kr = orig_vm_protect(mach_task_self(), page, 0x4000, FALSE,
+                                       VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+    bool wrote = false;
+    if (kr == KERN_SUCCESS) {
+        *cell = replacement;
+        wrote = true;
+    }
+    if (g_vmg) core_vm_guard_leave_internal(g_vmg);
+    return wrote;
+}
+
+size_t core_hooks_bind_image(const void *mh, const char *path) {
+    if (!mh || (uintptr_t)mh == g_self_start) return 0;
+    const struct mach_header_64 *mh64 = (const struct mach_header_64 *)mh;
+    uint32_t bound = core_rebind_image(mh, lookup_rebind, store_got_slot, NULL);
+    uint32_t got_bound = 0;
+    bool skip_got = (raw_access("/tmp/cn_skip_got_addr", F_OK) == 0);
+    bool main_only = (raw_access("/tmp/cn_got_main_only", F_OK) == 0);
+    bool skip_main = (raw_access("/tmp/cn_got_skip_main", F_OK) == 0);
+    if (!skip_got && bound == 0 &&
+        (!main_only || mh64->filetype == MH_EXECUTE) &&
+        (!skip_main || mh64->filetype != MH_EXECUTE)) {
+        got_bound = core_rebind_got_by_addr(mh, lookup_addr_rebind, store_got_slot, NULL);
+    }
+    uint32_t total = bound + got_bound;
+    if (total > 0) {
+        char msg[CORE_DIAG_LINE_MAX];
+        snprintf(msg, sizeof(msg), "%u+%u %s", bound, got_bound, path ? path : "?");
+        log_event("REBOUND", msg);
+    }
+    return total;
+}
+
+__attribute__((visibility("default")))
+void *core_next_dlsym_stealth(const char *symbol, const void *caller) {
+    if (!symbol || !g_ps || !g_prof.dlsym_stealth) return NULL;
+    if (caller && !is_caller_external((uintptr_t)caller)) return NULL;
+    if (caller && raw_access("/tmp/cn_trace_dlsym", F_OK) == 0 && orig_dladdr) {
+        Dl_info cdi;
+        if (orig_dladdr(caller, &cdi) && cdi.dli_fname &&
+            (strstr(cdi.dli_fname, ".app/") != NULL || strstr(cdi.dli_fname, ".framework/") != NULL) &&
+            strncmp(symbol, "CMPhoto", 7) != 0 && strncmp(symbol, "kCMPhoto", 8) != 0 &&
+            strncmp(symbol, "kCA", 3) != 0 && strncmp(symbol, "ColorSync", 9) != 0 &&
+            strncmp(symbol, "kColorSync", 10) != 0) {
+            log_event("DLSYM_APP", symbol);
+            core_next_flush_diag_now();
+        }
+    }
+    const core_stealth_sym_t *st = core_pointer_stealth_lookup_name(g_ps, symbol);
+    return st ? (void *)st->hook_addr : NULL;
+}
+
+__attribute__((visibility("default")))
+void core_next_set_shim_range(uintptr_t start, uintptr_t end) {
+    g_shim_start = start & 0x7fffffffffULL;
+    g_shim_end = end & 0x7fffffffffULL;
+}
+
+__attribute__((visibility("default")))
+bool core_next_is_hidden_image(const char *path) {
+    return is_hidden_dyld_name(path);
+}
+
+__attribute__((visibility("default")))
+void core_next_set_dyld_raws(uint32_t (*raw_count)(void),
+                             const char *(*raw_name)(uint32_t),
+                             const void *(*raw_hdr)(uint32_t),
+                             intptr_t (*raw_slide)(uint32_t),
+                             int (*raw_dladdr)(const void *, void *)) {
+    if (raw_count) orig_dyld_image_count = raw_count;
+    if (raw_name) orig_dyld_get_image_name = raw_name;
+    if (raw_hdr) orig_dyld_get_image_header = (const struct mach_header *(*)(uint32_t))raw_hdr;
+    if (raw_slide) orig_dyld_get_image_vmaddr_slide = raw_slide;
+    if (raw_dladdr) orig_dladdr = (int (*)(const void *, Dl_info *))raw_dladdr;
+}
+
+__attribute__((visibility("default")))
+int core_next_dladdr_post(const void *addr, void *info_ptr, int raw_ret) {
+    Dl_info *info = (Dl_info *)info_ptr;
+    if (addr && g_ps && g_prof.dlsym_stealth) {
+        const core_stealth_sym_t *st = core_pointer_stealth_lookup_hook(g_ps, (uintptr_t)addr);
+        if (st) {
+            if (raw_ret != 0 && info) {
+                info->dli_fname = st->spoof_fname;
+                info->dli_fbase = (void *)st->spoof_fbase;
+                info->dli_sname = st->sym_name;
+                info->dli_saddr = (void *)st->orig_addr;
+            }
+            return raw_ret;
+        }
+        const void *sw_orig = core_objc_lookup_orig_imp(addr);
+        if (sw_orig && orig_dladdr) {
+            return orig_dladdr(sw_orig, info);
+        }
+    }
+    if (raw_ret != 0 && info && info->dli_fname && core_objc_is_hidden_image_path(info->dli_fname)) {
+        memset(info, 0, sizeof(*info));
+        return 0;
+    }
+    return raw_ret;
+}
+
+__attribute__((visibility("default")))
+int core_next_raw_hook_access(const char *path, int mode) {
+    if (!g_in_hook && path && is_caller_external((uintptr_t)__builtin_return_address(0))) {
+        g_in_hook++;
+        bool blocked = core_path_is_restricted(path);
+        g_in_hook--;
+        if (blocked) {
+            log_event("BLOCK_ACCESS", path);
+            errno = ENOENT;
+            return -1;
+        }
+    }
+    return raw_access(path, mode);
+}
+
+__attribute__((visibility("default")))
+int core_next_raw_hook_stat(const char *path, struct stat *st) {
+    if (!g_in_hook && path && is_caller_external((uintptr_t)__builtin_return_address(0))) {
+        g_in_hook++;
+        bool blocked = core_path_is_restricted(path);
+        g_in_hook--;
+        if (blocked) {
+            log_event("BLOCK_STAT", path);
+            errno = ENOENT;
+            return -1;
+        }
+    }
+    return raw_stat(path, st);
+}
+
+__attribute__((visibility("default")))
+int core_next_raw_hook_lstat(const char *path, struct stat *st) {
+    if (!g_in_hook && path && is_caller_external((uintptr_t)__builtin_return_address(0))) {
+        g_in_hook++;
+        bool blocked = core_path_is_restricted(path);
+        g_in_hook--;
+        if (blocked) {
+            log_event("BLOCK_LSTAT", path);
+            errno = ENOENT;
+            return -1;
+        }
+    }
+    return raw_lstat(path, st);
+}
+
+__attribute__((visibility("default")))
+ssize_t core_next_raw_hook_readlink(const char *path, char *buf, size_t bufsiz) {
+    if (!g_in_hook && path && is_caller_external((uintptr_t)__builtin_return_address(0))) {
+        g_in_hook++;
+        bool blocked = core_path_is_restricted(path);
+        g_in_hook--;
+        if (blocked) {
+            log_event("BLOCK_READLINK", path);
+            errno = ENOENT;
+            return -1;
+        }
+    }
+    return raw_readlink(path, buf, bufsiz);
+}
