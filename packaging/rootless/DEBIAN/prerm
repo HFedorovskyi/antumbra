@@ -2,6 +2,14 @@
 set -e
 
 BASEBIN="/var/jb/basebin"
+if [ ! -d "$BASEBIN" ]; then
+    for cand in /private/preboot/*/dopamine-*/procursus/basebin; do
+        if [ -d "$cand" ]; then
+            BASEBIN="$cand"
+            break
+        fi
+    done
+fi
 JBCTL="$BASEBIN/jbctl"
 
 case "$1" in
@@ -10,8 +18,10 @@ case "$1" in
             cp -p "$BASEBIN/systemhook.dylib.orig" "$BASEBIN/systemhook.dylib.rest"
             chmod 755 "$BASEBIN/systemhook.dylib.rest"
             mv -f "$BASEBIN/systemhook.dylib.rest" "$BASEBIN/systemhook.dylib"
-            if [ -x "$JBCTL" ]; then
-                "$JBCTL" trustcache add "$BASEBIN/systemhook.dylib" >/dev/null 2>&1 || true
+            if [ -x "$JBCTL" ] && command -v ldid >/dev/null 2>&1; then
+                for h in $(ldid -h "$BASEBIN/systemhook.dylib" 2>/dev/null | sed -n 's/^CDHash=//p' | cut -c1-40); do
+                    "$JBCTL" trustcache add "$h" >/dev/null 2>&1 || true
+                done
             fi
         fi
         ;;

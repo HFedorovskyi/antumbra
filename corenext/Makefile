@@ -21,10 +21,11 @@ else
 endif
 
 HOST_FLAGS := -std=c99 -O2 -Wall -Wextra -Werror -Iinclude -Isrc
-IOS_FLAGS  := -target arm64-apple-ios14.0 -isysroot $(IOS_SDK) \
+IOS_FLAGS  := -arch arm64 -arch arm64e -miphoneos-version-min=15.0 -isysroot $(IOS_SDK) \
               -O2 -Wall -Wextra -Werror -fobjc-arc -Iinclude -Isrc
 
 C_CORE_SRCS := \
+	src/policy/crash_guard.c \
 	src/policy/path_norm.c \
 	src/policy/sysctl_tracker.c \
 	src/policy/vm_guard.c \

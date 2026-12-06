@@ -5,13 +5,16 @@
 #include <mach/mach.h>
 #include <pthread.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "../../include/core_config.h"
 #include "../adapters/purelive_adapter.h"
 #include "../hook/pointer_stealth.h"
 #include "../hook/slot_redirector.h"
+#include "../policy/crash_guard.h"
 #include "../policy/path_norm.h"
 #include "../policy/sysctl_tracker.h"
 #include "../policy/vm_guard.h"
@@ -122,8 +125,10 @@ static void inspect_loaded_image(const struct mach_header *mh, intptr_t slide) {
         core_hooks_bind_image(mh, path);
     }
 
-    core_svc_arm_oz_hwforge(mh, path);
-    core_svc_arm_licel_hw(mh, path);
+    if (g_profile.hook_hw_bp) {
+        core_svc_arm_oz_hwforge(mh, path);
+        core_svc_arm_licel_hw(mh, path);
+    }
 
     bool skip_svc = g_process_svc_guard || core_purelive_should_skip_svc(mh, path) ||
                     is_oz_sdk ||
@@ -140,7 +145,8 @@ static void inspect_loaded_image(const struct mach_header *mh, intptr_t slide) {
                               strstr(path, "/Fool.app/") != NULL ||
                               strstr(path, "/ios_runtime") != NULL ||
                               strstr(path, "/TMX") != NULL));
-    if (!skip_svc && (g_profile.hook_mainexe_svc || mh->filetype != MH_EXECUTE)) {
+    if (!skip_svc &&
+        (mh->filetype == MH_EXECUTE ? g_profile.hook_mainexe_svc : g_profile.hook_framework_svc)) {
         (void)core_svc_patch_image(mh, path);
     }
 
@@ -188,10 +194,70 @@ static void *diag_flush_thread(void *arg) {
     return NULL;
 }
 
+static core_guard_tier_t select_initial_tier(int64_t *out_guard_start) {
+    core_guard_tier_t tier = CORE_GUARD_TIER_HARDENED;
+    int64_t guard_start = 0;
+
+    const char *env_tier = getenv("__CN_TIER");
+    if (env_tier) {
+        if (strcmp(env_tier, "standard") == 0 || strcmp(env_tier, "1") == 0) {
+            tier = CORE_GUARD_TIER_STANDARD;
+        } else if (strcmp(env_tier, "hardened") == 0 || strcmp(env_tier, "2") == 0) {
+            tier = CORE_GUARD_TIER_HARDENED;
+        }
+        unsetenv("__CN_TIER");
+    }
+
+    const char *env_start = getenv("__CN_GUARD_START");
+    if (env_start) {
+        guard_start = (int64_t)strtoll(env_start, NULL, 10);
+        unsetenv("__CN_GUARD_START");
+    }
+
+    const char *env_jb_root = getenv("__CN_JB_ROOT");
+    if (env_jb_root && env_jb_root[0] == '/') {
+        core_path_set_jb_root(env_jb_root);
+        unsetenv("__CN_JB_ROOT");
+    }
+
+    if (guard_start <= 0) {
+        const char *home = getenv("HOME");
+        char guard_path[1024];
+        core_guard_state_t st;
+        if (home && core_guard_build_path(home, guard_path, sizeof(guard_path)) &&
+            core_guard_load_file(guard_path, &st) &&
+            st.tier != CORE_GUARD_TIER_OFF && st.start_sec > 0 && st.last_pid == (int32_t)getpid()) {
+            guard_start = st.start_sec;
+            if (!env_tier) {
+                tier = st.tier;
+            }
+        }
+    }
+
+    if (access("/tmp/cn_force_standard", F_OK) == 0) {
+        tier = CORE_GUARD_TIER_STANDARD;
+    }
+    if (out_guard_start) *out_guard_start = guard_start;
+    return tier;
+}
+
 __attribute__((constructor))
 static void core_next_ctor(void) {
     if (access("/tmp/cn_noop", F_OK) == 0) return;
-    g_profile = core_profile_default_stealth();
+
+    const char *dyld_mode = getenv("__CN_DYLD_MODE");
+    char dyld_mode_copy[16] = "unknown";
+    if (dyld_mode && dyld_mode[0]) {
+        strlcpy(dyld_mode_copy, dyld_mode, sizeof(dyld_mode_copy));
+        unsetenv("__CN_DYLD_MODE");
+    }
+
+    int64_t guard_start = 0;
+    core_guard_tier_t tier = select_initial_tier(&guard_start);
+    g_profile = (tier == CORE_GUARD_TIER_STANDARD)
+                    ? core_profile_default_standard()
+                    : core_profile_default_stealth();
+
     core_vm_guard_init(&g_vm_guard);
     core_sysctl_tracker_init(&g_sysctl_tracker);
     core_pointer_stealth_init(&g_ptr_stealth);
@@ -205,15 +271,37 @@ static void core_next_ctor(void) {
         core_objc_install(&g_diag_ring);
     }
 
-    resolve_dsc_svc_gadget();
+    if (g_profile.hook_dsc_slots) {
+        resolve_dsc_svc_gadget();
+    }
     _dyld_register_func_for_add_image(inspect_loaded_image);
     dispatch_async(dispatch_get_main_queue(), ^{
         core_objc_try_late_hooks(NULL);
         core_next_flush_diag_now();
     });
-    log_ringf("CoreNext init mode=%d mainexe_svc=%d dsc_slots=%d",
+
+    if (guard_start > 0) {
+        const char *home_env = getenv("HOME");
+        NSString *homeCopy = home_env ? [NSString stringWithUTF8String:home_env] : nil;
+        int32_t self_pid = (int32_t)getpid();
+        if (homeCopy) {
+            dispatch_after(
+                dispatch_time(DISPATCH_TIME_NOW,
+                              (int64_t)(CORE_GUARD_ALIVE_SECONDS + 1) * NSEC_PER_SEC),
+                dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                    (void)core_guard_mark_alive_file(homeCopy.UTF8String,
+                                                     guard_start,
+                                                     self_pid,
+                                                     (int64_t)time(NULL));
+                });
+        }
+    }
+
+    log_ringf("CoreNext init tier=%s dyld=%s mode=%d mainexe_svc=%d dsc_slots=%d hw_bp=%d guard_start=%lld",
+              core_guard_tier_name(tier), dyld_mode_copy,
               (int)g_profile.mode, (int)g_profile.hook_mainexe_svc,
-              (int)g_profile.hook_dsc_slots);
+              (int)g_profile.hook_dsc_slots, (int)g_profile.hook_hw_bp,
+              (long long)guard_start);
 
     if (access("/tmp/corenext_diag.enable", F_OK) == 0) {
         core_next_flush_diag_now();

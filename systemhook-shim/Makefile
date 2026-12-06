@@ -26,7 +26,8 @@ SRCS := \
 	deps/libjailbreak/inline_svc.c \
 	deps/libjailbreak/inline_svc.S \
 	deps/libjailbreak/hookd.c \
-	deps/litehook/litehook.c
+	deps/litehook/litehook.c \
+	../corenext/src/policy/crash_guard.c
 
 INCLUDES := -Isrc -Ideps/include -Ideps/litehook -Ideps/include/libjailbreak
 

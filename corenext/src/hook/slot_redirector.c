@@ -94,3 +94,70 @@ bool core_arm64_insn_reloc_safe(uint32_t insn) {
     }
     return true;
 }
+
+bool core_svc_image_is_obfuscated(const uint8_t *code_buf, size_t code_size,
+                                  const core_svc_hit_t *hits, size_t n,
+                                  size_t *out_off) {
+    if (!code_buf || !hits || n == 0) return false;
+    for (size_t i = 0; i < n; i++) {
+        size_t off = hits[i].offset;
+        if (hits[i].is_svc_0) {
+            if (out_off) *out_off = off;
+            return true;
+        }
+        if (off >= 4 && off + 4 <= code_size) {
+            uint32_t prev = read_u32_le(code_buf + off - 4);
+            if ((prev & 0xffe0ffffu) == 0xaa0003f0u || /* mov x16, xN (dynamic syscall #) */
+                (prev & 0xfc000000u) == 0x14000000u) { /* b <imm> into svc (CFF) */
+                if (out_off) *out_off = off;
+                return true;
+            }
+        }
+        if (off + 8 <= code_size) {
+            uint32_t next = read_u32_le(code_buf + off + 4);
+            if ((next & 0xffc003ffu) == 0xf94003f0u || /* ldr x16, [sp, #imm] */
+                (next & 0xffc07fffu) == 0xa94047f0u) { /* ldp x16, x17, [sp, #imm] */
+                if (out_off) *out_off = off;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool core_svc_find_mov_x16_x3_svc80(const uint8_t *code_buf, size_t code_size,
+                                    size_t *out_off) {
+    if (!code_buf || code_size < 8) return false;
+    for (size_t off = 0; off + 8 <= code_size; off += 4) {
+        if (read_u32_le(code_buf + off) == 0xaa0303f0u &&
+            read_u32_le(code_buf + off + 4) == CORE_ARM64_SVC_80) {
+            if (out_off) *out_off = off;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool core_macho_is_encrypted(const void *mh) {
+    if (!mh) return false;
+    const uint8_t *base = (const uint8_t *)mh;
+    uint32_t magic = read_u32_le(base);
+    if (magic != 0xfeedfacfu) return false;
+    uint32_t ncmds = read_u32_le(base + 16);
+    uint32_t sizeofcmds = read_u32_le(base + 20);
+    if (ncmds > 4096 || sizeofcmds > 0x100000u) return false;
+
+    const uint8_t *lc = base + 32;
+    const uint8_t *end = lc + sizeofcmds;
+    for (uint32_t i = 0; i < ncmds && lc + 8 <= end; i++) {
+        uint32_t cmd = read_u32_le(lc);
+        uint32_t cmdsize = read_u32_le(lc + 4);
+        if (cmdsize < 8 || lc + cmdsize > end) break;
+        if ((cmd == 0x2cu && cmdsize >= 24) || (cmd == 0x21u && cmdsize >= 20)) {
+            uint32_t cryptid = read_u32_le(lc + 16);
+            if (cryptid != 0) return true;
+        }
+        lc += cmdsize;
+    }
+    return false;
+}

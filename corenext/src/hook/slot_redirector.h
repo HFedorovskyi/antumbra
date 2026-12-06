@@ -62,4 +62,24 @@ void core_rollback_data_slot_redirect(const core_slot_patch_record_t *rec);
  */
 bool core_arm64_insn_reloc_safe(uint32_t insn);
 
+/**
+ * Heuristic check on __TEXT instructions around `svc` sites to identify
+ * obfuscated/anti-tamper patterns (`svc #0`, dynamic `mov x16, xN`, CFF branch,
+ * stack-restored `x16`) that must skip __TEXT code patching.
+ */
+bool core_svc_image_is_obfuscated(const uint8_t *code_buf, size_t code_size,
+                                  const core_svc_hit_t *hits, size_t n,
+                                  size_t *out_off);
+
+/**
+ * Pattern scan __TEXT for `mov x16, x3; svc #0x80` thunk (0xaa0303f0, 0xd4001001).
+ */
+bool core_svc_find_mov_x16_x3_svc80(const uint8_t *code_buf, size_t code_size,
+                                    size_t *out_off);
+
+/**
+ * Inspect Mach-O64 load commands for active FairPlay encryption (`cryptid != 0`).
+ */
+bool core_macho_is_encrypted(const void *mh);
+
 #endif

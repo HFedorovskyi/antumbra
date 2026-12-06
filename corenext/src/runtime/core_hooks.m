@@ -26,6 +26,7 @@
 #include <sys/time.h>
 #include <unistd.h>
 
+#include "../../include/core_pac.h"
 #include "../hook/macho_rebind.h"
 #include "../policy/path_norm.h"
 #include "../svc/svc_engine.h"
@@ -206,7 +207,7 @@ static void *(*xpc_dict_create)(const char *const *, const void *const *, size_t
 static void (*xpc_dict_set_i64)(void *, const char *, int64_t);
 
 static bool is_caller_external(uintptr_t ra) {
-    uintptr_t p = ra & 0x7fffffffffULL;
+    uintptr_t p = core_strip_u64((uint64_t)ra);
     if (g_self_end > g_self_start && p >= g_self_start && p < g_self_end) {
         return false;
     }
@@ -1489,7 +1490,7 @@ void core_dyld_sync_all_image_infos(void) {
             for (uint32_t i = 0; i < raw_cnt; i++) {
                 if (src[i].imageFilePath && core_objc_is_hidden_image_path(src[i].imageFilePath)) {
                     if (n_hidden < 32) {
-                        hidden_addrs[n_hidden++] = ((uintptr_t)src[i].imageLoadAddress) & 0x7fffffffffULL;
+                        hidden_addrs[n_hidden++] = core_strip_ptr(src[i].imageLoadAddress);
                     }
                     continue;
                 }
@@ -1500,7 +1501,7 @@ void core_dyld_sync_all_image_infos(void) {
             if (ai->uuidArray && ai->uuidArrayCount > 0 && ai->uuidArrayCount <= CORE_DYLD_MAX_UUIDS) {
                 const struct dyld_uuid_info *usrc = ai->uuidArray;
                 for (uintptr_t i = 0; i < ai->uuidArrayCount; i++) {
-                    uintptr_t la = ((uintptr_t)usrc[i].imageLoadAddress) & 0x7fffffffffULL;
+                    uintptr_t la = core_strip_ptr(usrc[i].imageLoadAddress);
                     if (contains_addr(hidden_addrs, n_hidden, la)) continue;
                     g_filt_uuids[next_idx][kept_u++] = usrc[i];
                 }
@@ -1686,7 +1687,7 @@ static const core_rebind_entry_t *get_rebind_table(size_t *out_cnt) {
         size_t i = 0;
 #define ADD_RB(sym, repl, orig) do { \
     if (i < (sizeof(tbl) / sizeof(tbl[0]))) { \
-        tbl[i++] = (core_rebind_entry_t){ (sym), (orig) ? (void *)(repl) : NULL, (uintptr_t)(orig) & 0x7fffffffffULL }; \
+        tbl[i++] = (core_rebind_entry_t){ (sym), (orig) ? (void *)(repl) : NULL, core_strip_ptr((const void *)(orig)) }; \
     } \
 } while (0)
         ADD_RB("_access", hook_access, orig_access);
@@ -1695,11 +1696,11 @@ static const core_rebind_entry_t *get_rebind_table(size_t *out_cnt) {
         ADD_RB("_open", hook_open, orig_open);
         ADD_RB("_openat", hook_openat, orig_openat);
         bool skip_ff = (raw_access("/tmp/cn_skip_ff", F_OK) == 0);
-        tbl[i++] = (core_rebind_entry_t){ "_fopen", skip_ff ? NULL : (void *)hook_fopen, (uintptr_t)orig_fopen & 0x7fffffffffULL };
-        tbl[i++] = (core_rebind_entry_t){ "_opendir", skip_ff ? NULL : (void *)hook_opendir, (uintptr_t)orig_opendir & 0x7fffffffffULL };
-        tbl[i++] = (core_rebind_entry_t){ "___opendir2", skip_ff ? NULL : (void *)hook___opendir2, (uintptr_t)orig___opendir2 & 0x7fffffffffULL };
-        tbl[i++] = (core_rebind_entry_t){ "_readlink", skip_ff ? NULL : (void *)hook_readlink, (uintptr_t)orig_readlink & 0x7fffffffffULL };
-        tbl[i++] = (core_rebind_entry_t){ "_fork", skip_ff ? NULL : (void *)hook_fork, (uintptr_t)orig_fork & 0x7fffffffffULL };
+        tbl[i++] = (core_rebind_entry_t){ "_fopen", skip_ff ? NULL : (void *)hook_fopen, core_strip_ptr((const void *)orig_fopen) };
+        tbl[i++] = (core_rebind_entry_t){ "_opendir", skip_ff ? NULL : (void *)hook_opendir, core_strip_ptr((const void *)orig_opendir) };
+        tbl[i++] = (core_rebind_entry_t){ "___opendir2", skip_ff ? NULL : (void *)hook___opendir2, core_strip_ptr((const void *)orig___opendir2) };
+        tbl[i++] = (core_rebind_entry_t){ "_readlink", skip_ff ? NULL : (void *)hook_readlink, core_strip_ptr((const void *)orig_readlink) };
+        tbl[i++] = (core_rebind_entry_t){ "_fork", skip_ff ? NULL : (void *)hook_fork, core_strip_ptr((const void *)orig_fork) };
         ADD_RB("_faccessat", hook_faccessat, orig_faccessat);
         ADD_RB("_unmount", hook_unmount, orig_unmount);
         ADD_RB("_pathconf", hook_pathconf, orig_pathconf);
@@ -1730,7 +1731,7 @@ static const core_rebind_entry_t *get_rebind_table(size_t *out_cnt) {
         ADD_RB("__dyld_get_image_header", hook_dyld_get_image_header, orig_dyld_get_image_header);
         ADD_RB("__dyld_get_image_vmaddr_slide", hook_dyld_get_image_vmaddr_slide, orig_dyld_get_image_vmaddr_slide);
         bool skip_ai = (raw_access("/tmp/cn_skip_addimg", F_OK) == 0);
-        tbl[i++] = (core_rebind_entry_t){ "__dyld_register_func_for_add_image", skip_ai ? NULL : (void *)hook_dyld_register_func_for_add_image, (uintptr_t)orig_dyld_register_func_for_add_image & 0x7fffffffffULL };
+        tbl[i++] = (core_rebind_entry_t){ "__dyld_register_func_for_add_image", skip_ai ? NULL : (void *)hook_dyld_register_func_for_add_image, core_strip_ptr((const void *)orig_dyld_register_func_for_add_image) };
         ADD_RB("_getenv", hook_getenv, orig_getenv);
         ADD_RB("_UIApplicationMain", hook_UIApplicationMain, orig_UIApplicationMain);
         ADD_RB("_exit", hook_exit, orig_exit);
@@ -2139,8 +2140,8 @@ void *core_next_dlsym_stealth(const char *symbol, const void *caller) {
 
 __attribute__((visibility("default")))
 void core_next_set_shim_range(uintptr_t start, uintptr_t end) {
-    g_shim_start = start & 0x7fffffffffULL;
-    g_shim_end = end & 0x7fffffffffULL;
+    g_shim_start = core_strip_u64((uint64_t)start);
+    g_shim_end = core_strip_u64((uint64_t)end);
 }
 
 __attribute__((visibility("default")))

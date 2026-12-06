@@ -17,6 +17,12 @@
 bool core_path_normalize(const char *in_path, char *out, size_t out_cap);
 
 /**
+ * Register a runtime jailbreak root path (e.g. dynamic JB_RootPath from Dopamine)
+ * so path stealth covers non-default rootless/preboot prefixes too.
+ */
+void core_path_set_jb_root(const char *jb_root);
+
+/**
  * Evaluate whether a raw path (after lexical normalization) touches a
  * jailbreak / preboot / fakelib / tweak-inject artifact that must be hidden.
  */

@@ -2,6 +2,14 @@
 set -e
 
 BASEBIN="/var/jb/basebin"
+if [ ! -d "$BASEBIN" ]; then
+    for cand in /private/preboot/*/dopamine-*/procursus/basebin; do
+        if [ -d "$cand" ]; then
+            BASEBIN="$cand"
+            break
+        fi
+    done
+fi
 
 case "$1" in
     purge)

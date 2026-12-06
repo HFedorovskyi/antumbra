@@ -1,4 +1,4 @@
-# Antumbra 5.0 — CoreNext Stealth-Shim (iOS 15–18)
+# Antumbra 5.1 — CoreNext Stealth-Shim (iOS 15–18)
 
 <p align="center">
   <strong>Universal Stealth Jailbreak-Detection Bypass for Rootless Dopamine</strong><br>
@@ -8,7 +8,7 @@
 <p align="center">
   <img alt="Platform" src="https://img.shields.io/badge/iOS-15.0%20--%2018.6.2-0A84FF?style=flat-square">
   <img alt="Jailbreak" src="https://img.shields.io/badge/Dopamine-3.x%20Rootless-5E5CE6?style=flat-square">
-  <img alt="Package" src="https://img.shields.io/badge/Package-me.fedorovskyi.antumbra%205.0.0-30D158?style=flat-square">
+  <img alt="Package" src="https://img.shields.io/badge/Package-me.fedorovskyi.antumbra%205.1.0-30D158?style=flat-square">
   <img alt="Suite" src="https://img.shields.io/badge/Verified%20Suite-14%2F14%20%7C%2068%2F69%20Apps-FF9F0A?style=flat-square">
   <img alt="License" src="https://img.shields.io/badge/License-BSD--3--Clause%20%2B%20MIT-8E8E93?style=flat-square">
 </p>
@@ -37,12 +37,18 @@ flowchart LR
     D --> G["SVC + DSC + HW-BP Engine<br/>(inline svc #0x80, auto-skip CRC/obfuscated, HW breakpoints)"]
 ```
 
-### What Antumbra 5.0 Adds
+### What Antumbra 5.1 Adds
 
-* **Stealth Injection (`systemhook-shim/`)**
-  * Early `dyld4` vtable shimming (`_dyld_image_count`, `_dyld_get_image_header`, `_dyld_get_image_vmaddr_slide`, `_dyld_get_image_name`, `dladdr`, `dlsym`) with $O(1)$ visible-index cache.
-  * Strips `DYLD_INSERT_LIBRARIES`, `DISABLE_TWEAKS`, `_SafeMode`, `_MSSafeMode` and leaves `TweakLoader.dylib` unloaded inside matched targets.
-  * Built-in protection for jailbreak tools (`Dopamine`, `Sileo`, `Zebra`, `Filza`, `NewTerm`, `TrollStore`, `Geranium`) plus `!pattern` exclusions.
+* **Stealth Injection & Portability (`systemhook-shim/`)**
+  * Early `dyld4` vtable shimming (`_dyld_image_count`, `_dyld_get_image_header`, `_dyld_get_image_vmaddr_slide`, `_dyld_get_image_name`, `dladdr`, `dlsym`) with $O(1)$ visible-index cache and dynamic `JB_RootPath` resolution.
+  * Strips `DYLD_INSERT_LIBRARIES`, `DISABLE_TWEAKS`, `_SafeMode`, `_MSSafeMode` and leaves `TweakLoader.dylib` unloaded inside matched targets (and when auto-blocked by Crash-Loop Guard).
+  * Built-in protection for jailbreak tools (`Dopamine`, `Sileo`, `Zebra`, `Filza`, `NewTerm`, `TrollStore`, `Geranium`) plus layered rules (`@standard:`, `@hardened:`, `@off:` / `!pattern`).
+* **Two-Tier Stealth + Crash-Loop Guard (`corenext/`)**
+  * **`Standard` vs `Hardened` profiles**: `Standard` keeps non-destructive stealth (`dyld4`, FS/path canonicalization, `sysctl`/`csops`/`vm_region`, `dlsym`, ObjC, GOT rebind) without `__TEXT` inline patching or HW-BP threads; `Hardened` enables the full `SVC + DSC + HW-BP + SDK adapters` engine.
+  * **Automatic Crash-Loop Guard**: Tracks startup health in `$HOME/Library/Application Support/Antumbra/cn_guard.txt`; after 2 early exits (`<10s`), auto-downgrades `Hardened -> Standard`, and after 2 more early exits, auto-disables (`Off`) until reset in Settings.
+  * **Universal `arm64 + arm64e` Engine**: PAC-safe pointer stripping (`ptrauth_strip`), Mach-O obfuscation/encryption classifiers, and runtime pattern fallback for `OZLivenessSDK`.
+* **Native Settings Pane (`prefs/`)**
+  * Standalone `AntumbraPrefs.bundle` (`arm64 + arm64e`, zero Theos/`AltList` dependency) with global toggle, default tier switch, searchable per-app `Auto` / `Standard` / `Hardened` / `Off` picker, live Crash-Loop Guard status/reset, and `Export Diagnostic Report`.
 * **CoreNext Universal Bypass Engine (`corenext/`)**
   * **Filesystem & Environment Stealth**: Canonical path normalization resolving `/private/preboot`, symlinks, and `..` traversals across libc, `syscall`, `__mac_syscall`, `NSFileManager`, `NSURL`, `NSString`/`NSData`, `UIApplication canOpenURL:`, `fork`, `ptrace`, `csops`, `sysctl`/`sysctlbyname`, `statfs`/`getfsstat`/`getmntinfo`.
   * **Memory & Pointer Stealth**: Filters `CoreNext.dylib`, `systemhook.dylib`, and unowned executable regions out of `vm_region_64`, `vm_region_recurse_64`, `mach_vm_region`, `mach_vm_region_recurse`, `task_info(TASK_DYLD_INFO)`, and `dlsym`/`dladdr` lookups while leaving `dyld_shared_cache` intact.
@@ -63,28 +69,29 @@ flowchart LR
 
 ### Install (Rootless Dopamine)
 
-1. Download `me.fedorovskyi.antumbra_5.0.0_iphoneos-arm64.deb` from [Releases](https://github.com/HFedorovskyi/antumbra/releases).
+1. Download `me.fedorovskyi.antumbra_5.1.0_iphoneos-arm64.deb` from [Releases](https://github.com/HFedorovskyi/antumbra/releases).
 2. Install via **Sileo**, **Zebra**, **Filza**, or SSH:
    ```sh
-   dpkg -i me.fedorovskyi.antumbra_5.0.0_iphoneos-arm64.deb
+   dpkg -i me.fedorovskyi.antumbra_5.1.0_iphoneos-arm64.deb
    ```
 3. On install, `postinst`:
    * Backs up `/var/jb/basebin/systemhook.dylib` to `/var/jb/basebin/systemhook.dylib.orig` (if not already backed up).
-   * Installs `CoreNext.dylib`, `antumbra-systemhook.dylib` → `systemhook.dylib`, and adds both to `jbctl trustcache`.
-   * Creates `/var/jb/basebin/corenext_targets.txt` (if absent) targeting all user apps under `/var/containers/Bundle/Application/` while excluding `!/PlugIns/`.
+   * Installs universal `CoreNext.dylib`, `antumbra-systemhook.dylib` → `systemhook.dylib`, `AntumbraPrefs.bundle`, and registers CDHashes via `jbctl trustcache add`.
+   * Creates `/var/jb/basebin/corenext_targets.txt` (if absent) targeting all user apps under `/var/containers/Bundle/Application/` while excluding `!/PlugIns/`. Settings writes user overrides to `JBRoot/var/mobile/Library/Preferences/me.fedorovskyi.antumbra.targets.txt`.
 4. On removal (`dpkg -r me.fedorovskyi.antumbra`), `prerm` automatically restores `systemhook.dylib.orig` → `systemhook.dylib`.
 
 > [!NOTE]
-> Reboot/userspace-reboot is not required for newly launched apps once `systemhook.dylib` is updated, though killing already-running target apps ensures they launch under the new shim. If an app runs **Promon SHIELD** (e.g. `Sparkasse`), keep it in Dopamine's `ProcessBlacklist` (`/var/jb/basebin/config.plist`) or add `!/AppName.app/` to `/var/jb/basebin/corenext_targets.txt`.
+> Reboot/userspace-reboot is not required for newly launched apps once `systemhook.dylib` is updated, though killing already-running target apps ensures they launch under the new shim (respring is recommended if `Settings` is already open for `AntumbraPrefs.bundle`). If an app runs **Promon SHIELD** (e.g. `Sparkasse`), keep it in Dopamine's `ProcessBlacklist` (`/var/jb/basebin/config.plist`) or add `!/AppName.app/` to `/var/jb/basebin/corenext_targets.txt`.
 
 ### Configuration (`/var/jb/basebin/corenext_targets.txt`)
 
-One substring match per line (`#` for comments, `!` prefix to exclude):
+One rule per line (`#` for comments, `!pattern` or `@off:pattern` to exclude, `@standard:pattern` / `@hardened:pattern` to pin profile):
 
 ```text
 /var/containers/Bundle/Application/
 !/PlugIns/
-# Example per-app opt-out:
+# Example per-app rules:
+# @standard:/SomeApp.app/
 # !/BankingWhiteLabel.app/
 ```
 
@@ -96,7 +103,7 @@ Requires macOS (Xcode iOS SDK) or an iOS jailbroken device with `clang`, `ldid`,
 # Pure-C unit tests (host or device)
 make test
 
-# Build CoreNext.dylib (arm64), antumbra-systemhook.dylib (arm64 + arm64e), and .deb
+# Build CoreNext.dylib (arm64 + arm64e), antumbra-systemhook.dylib (arm64 + arm64e), AntumbraPrefs.bundle (arm64 + arm64e), and .deb
 make deb
 ```
 
@@ -126,12 +133,18 @@ flowchart LR
     D --> G["SVC + DSC + HW-BP движок<br/>(инлайн svc #0x80, авто-скип CRC/обфускации, HW брейкпоинты)"]
 ```
 
-### Основные возможности Antumbra 5.0
+### Основные возможности Antumbra 5.1
 
-* **Стелс-инжект (`systemhook-shim/`)**
-  * Перехват рутин `dyld4` (`_dyld_image_count`, `_dyld_get_image_header`, `_dyld_get_image_vmaddr_slide`, `_dyld_get_image_name`, `dladdr`, `dlsym`) с $O(1)$-кэшем видимых индексов.
-  * Очищает `DYLD_INSERT_LIBRARIES`, `DISABLE_TWEAKS`, `_SafeMode`, `_MSSafeMode` и не загружает `TweakLoader.dylib` в целевой процесс.
-  * Встроенная защита от срабатывания в JB-утилитах (`Dopamine`, `Sileo`, `Zebra`, `Filza`, `NewTerm`, `TrollStore`, `Geranium`) и поддержка `!исключений`.
+* **Стелс-инжект и переносимость (`systemhook-shim/`)**
+  * Перехват рутин `dyld4` (`_dyld_image_count`, `_dyld_get_image_header`, `_dyld_get_image_vmaddr_slide`, `_dyld_get_image_name`, `dladdr`, `dlsym`) с $O(1)$-кэшем видимых индексов и динамическим определением `JB_RootPath`.
+  * Очищает `DYLD_INSERT_LIBRARIES`, `DISABLE_TWEAKS`, `_SafeMode`, `_MSSafeMode` и не загружает `TweakLoader.dylib` в целевой процесс (включая аварийный откат Crash-Loop Guard).
+  * Встроенная защита от срабатывания в JB-утилитах (`Dopamine`, `Sileo`, `Zebra`, `Filza`, `NewTerm`, `TrollStore`, `Geranium`) и поддержка слоёных правил (`@standard:`, `@hardened:`, `@off:` / `!`).
+* **Два профиля стелса + Crash-Loop Guard (`corenext/`)**
+  * **`Standard` и `Hardened`**: `Standard` даёт неразрушающий обход без патчинга `__TEXT` и HW-BP; `Hardened` включает полный стек `SVC + DSC + HW-BP + SDK-адаптеры`.
+  * **Автоматический Crash-Loop Guard**: хранит состояние в `$HOME/Library/Application Support/Antumbra/cn_guard.txt`; после 2 быстрых падений (`<10 с`) переводит приложение на `Standard`, после ещё 2 — временно выключает (`Off`) до сброса в Настройках.
+  * **Universal `arm64 + arm64e` ядро**: PAC-безопасный `ptrauth_strip`, эвристики обфускации/шифрования Mach-O и runtime pattern-scan fallback для `OZLivenessSDK`.
+* **Нативная панель в Настройках iOS (`prefs/`)**
+  * Автономный `AntumbraPrefs.bundle` (`arm64 + arm64e`, без Theos и `AltList`): общий тумблер, профиль по умолчанию, поиск приложений и выбор `Auto` / `Standard` / `Hardened` / `Off`, статус и сброс Crash-Loop Guard, кнопка `Export Diagnostic Report`.
 * **Универсальное ядро обхода (`corenext/`)**
   * **Файловая система и окружение**: канонизация путей (`/private/preboot`, симлинки, `..`), фильтрация в libc, `syscall`, `__mac_syscall`, `NSFileManager`, `NSURL`, `NSString`/`NSData`, `UIApplication canOpenURL:`, `fork`, `ptrace`, `csops`, `sysctl`/`sysctlbyname`, `statfs`/`getfsstat`/`getmntinfo`.
   * **Память и стелс указателей**: сокрытие `CoreNext.dylib`, `systemhook.dylib` и не-Mach-O исполняемых страниц в `vm_region_64`, `vm_region_recurse_64`, `mach_vm_region*`, `task_info(TASK_DYLD_INFO)` и `dlsym`/`dladdr` без поломки системных библиотек `dyld_shared_cache`.
@@ -152,25 +165,26 @@ flowchart LR
 
 ### Установка (Rootless Dopamine)
 
-1. Скачай `me.fedorovskyi.antumbra_5.0.0_iphoneos-arm64.deb` со страницы [Releases](https://github.com/HFedorovskyi/antumbra/releases).
+1. Скачай `me.fedorovskyi.antumbra_5.1.0_iphoneos-arm64.deb` со страницы [Releases](https://github.com/HFedorovskyi/antumbra/releases).
 2. Установи через **Sileo**, **Zebra**, **Filza** или по SSH:
    ```sh
-   dpkg -i me.fedorovskyi.antumbra_5.0.0_iphoneos-arm64.deb
+   dpkg -i me.fedorovskyi.antumbra_5.1.0_iphoneos-arm64.deb
    ```
 3. Скрипт `postinst`:
    * Сохраняет резервную копию `/var/jb/basebin/systemhook.dylib` → `systemhook.dylib.orig` (если бэкапа ещё нет).
-   * Устанавливает `CoreNext.dylib`, заменяет `systemhook.dylib` на шим и добавляет оба файла в `jbctl trustcache`.
-   * Создаёт `/var/jb/basebin/corenext_targets.txt` (если файла нет) со включением всех пользовательских приложений `/var/containers/Bundle/Application/` и исключением `!/PlugIns/`.
+   * Устанавливает universal `CoreNext.dylib`, `antumbra-systemhook.dylib` → `systemhook.dylib`, `AntumbraPrefs.bundle` и регистрирует CDHash в `jbctl trustcache add`.
+   * Создаёт `/var/jb/basebin/corenext_targets.txt` (если файла нет) со включением всех пользовательских приложений `/var/containers/Bundle/Application/` и исключением `!/PlugIns/`. Настройки пользователя сохраняются отдельно в `JBRoot/var/mobile/Library/Preferences/me.fedorovskyi.antumbra.targets.txt`.
 4. При удалении пакета (`dpkg -r me.fedorovskyi.antumbra`) скрипт `prerm` автоматически восстанавливает оригинальный `systemhook.dylib.orig`.
 
 ### Настройка (`/var/jb/basebin/corenext_targets.txt`)
 
-По одной подстроке пути на строку (`#` — комментарий, `!` в начале — исключение):
+По одному правилу на строку (`#` — комментарий, `!` / `@off:` — исключение, `@standard:` / `@hardened:` — фиксация профиля):
 
 ```text
 /var/containers/Bundle/Application/
 !/PlugIns/
-# Пример исключения конкретного приложения:
+# Примеры правил для конкретных приложений:
+# @standard:/SomeApp.app/
 # !/BankingWhiteLabel.app/
 ```
 
@@ -180,7 +194,7 @@ flowchart LR
 # Юнит-тесты CoreNext (на хосте или устройстве)
 make test
 
-# Сборка CoreNext.dylib (arm64), antumbra-systemhook.dylib (arm64 + arm64e) и .deb
+# Сборка CoreNext.dylib (arm64 + arm64e), antumbra-systemhook.dylib (arm64 + arm64e), AntumbraPrefs.bundle (arm64 + arm64e) и .deb
 make deb
 ```
 

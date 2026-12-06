@@ -1,8 +1,8 @@
-VERSION := 5.0.0
+VERSION := 5.1.0
 
-.PHONY: all test corenext shim deb clean
+.PHONY: all test corenext shim prefs deb clean
 
-all: test corenext shim
+all: test corenext shim prefs
 
 test:
 	$(MAKE) -C corenext test
@@ -13,10 +13,14 @@ corenext:
 shim:
 	$(MAKE) -C systemhook-shim
 
-deb: corenext shim
+prefs:
+	$(MAKE) -C prefs
+
+deb: corenext shim prefs
 	./packaging/build_deb.sh $(VERSION)
 
 clean:
 	$(MAKE) -C corenext clean
 	$(MAKE) -C systemhook-shim clean
+	$(MAKE) -C prefs clean
 	rm -rf build dist

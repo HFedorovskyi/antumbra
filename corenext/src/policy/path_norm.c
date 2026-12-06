@@ -2,9 +2,33 @@
 
 #include <string.h>
 
+static char g_runtime_jb_root[512];
+static size_t g_runtime_jb_root_len = 0;
+
 static bool starts_with_prefix(const char *s, const char *prefix) {
     size_t plen = strlen(prefix);
     return strncmp(s, prefix, plen) == 0 && (s[plen] == '\0' || s[plen] == '/');
+}
+
+void core_path_set_jb_root(const char *jb_root) {
+    char norm[512];
+    if (!jb_root || jb_root[0] != '/' || !core_path_normalize(jb_root, norm, sizeof(norm))) {
+        g_runtime_jb_root[0] = '\0';
+        g_runtime_jb_root_len = 0;
+        return;
+    }
+    const char *store = norm;
+    if (starts_with_prefix(norm, "/private/var")) {
+        store = norm + strlen("/private");
+    }
+    if (strcmp(store, "/") == 0) {
+        g_runtime_jb_root[0] = '\0';
+        g_runtime_jb_root_len = 0;
+        return;
+    }
+    size_t len = strlen(store);
+    memcpy(g_runtime_jb_root, store, len + 1);
+    g_runtime_jb_root_len = len;
 }
 
 bool core_path_normalize(const char *in_path, char *out, size_t out_cap) {
@@ -119,6 +143,12 @@ bool core_path_is_restricted(const char *raw_path) {
             starts_with_prefix(canonical, restricted_prefixes[i])) {
             return true;
         }
+    }
+
+    if (g_runtime_jb_root_len > 0 &&
+        (starts_with_prefix(norm, g_runtime_jb_root) ||
+         starts_with_prefix(canonical, g_runtime_jb_root))) {
+        return true;
     }
 
     if (strstr(norm, ".fakelib") != NULL ||

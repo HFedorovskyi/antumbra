@@ -6,6 +6,8 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "../../include/core_pac.h"
+
 #define CORE_REBIND_MAX_SEGMENTS 24
 
 typedef struct {
@@ -483,7 +485,7 @@ static inline uint32_t core_rebind_got_by_addr(const void *mh,
             for (size_t k = 0; k < count; k++) {
                 uintptr_t cur = slots[k];
                 if (cur < 0x100000000ULL) continue;
-                void *rep = lookup_addr(cur & 0x0000007fffffffffULL, ctx);
+                void *rep = lookup_addr(core_strip_u64((uint64_t)cur), ctx);
                 if (rep && store((uintptr_t)&slots[k], rep, ctx)) {
                     applied++;
                 }

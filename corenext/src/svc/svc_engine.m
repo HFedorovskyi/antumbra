@@ -265,39 +265,12 @@ static bool find_code_section(const struct mach_header_64 *mh, intptr_t slide,
     return false;
 }
 
-static bool is_obfuscated_svc_image(uint64_t code_va, uint64_t code_sz,
-                                    const core_svc_hit_t *hits, size_t n,
-                                    size_t *out_off) {
-    for (size_t i = 0; i < n; i++) {
-        size_t off = hits[i].offset;
-        if (hits[i].is_svc_0) {
-            if (out_off) *out_off = off;
-            return true;
-        }
-        if (off >= 4) {
-            uint32_t prev = 0;
-            memcpy(&prev, (const void *)(uintptr_t)(code_va + off - 4), 4);
-            if ((prev & 0xffe0ffffu) == 0xaa0003f0u || /* mov x16, xN (dynamic syscall #) */
-                (prev & 0xfc000000u) == 0x14000000u) { /* b <imm> into svc (CFF) */
-                if (out_off) *out_off = off;
-                return true;
-            }
-        }
-        if (off + 8 <= code_sz) {
-            uint32_t next = 0;
-            memcpy(&next, (const void *)(uintptr_t)(code_va + off + 4), 4);
-            if ((next & 0xffc003ffu) == 0xf94003f0u || /* ldr x16, [sp, #imm] */
-                (next & 0xffc07fffu) == 0xa94047f0u) { /* ldp x16, x17, [sp, #imm] */
-                if (out_off) *out_off = off;
-                return true;
-            }
-        }
-    }
-    return false;
-}
-
 size_t core_svc_patch_image(const void *mh, const char *path) {
     if (!mh || ((const struct mach_header *)mh)->magic != MH_MAGIC_64) return 0;
+    if (core_macho_is_encrypted(mh)) {
+        svc_logf("svc_patch_skip_crypt %s", path ? path : "?");
+        return 0;
+    }
     core_rebind_image_t img;
     core_rebind_parse_image(&img, mh);
 
@@ -325,7 +298,8 @@ size_t core_svc_patch_image(const void *mh, const char *path) {
         return 0;
     }
     size_t obf_off = 0;
-    if (is_obfuscated_svc_image(code_va, code_sz, hits, n, &obf_off)) {
+    if (core_svc_image_is_obfuscated((const uint8_t *)(uintptr_t)code_va,
+                                     (size_t)code_sz, hits, n, &obf_off)) {
         svc_logf("svc_patch_skip_obf %s n=%zu off=0x%zx", path ? path : "?", n, obf_off);
         free(hits);
         return 0;
@@ -780,12 +754,17 @@ static _Atomic bool g_hw_stepping = false;
 
 static void oz_set_pc(arm_thread_state64_t *ts, uintptr_t pc) {
 #if __has_feature(ptrauth_calls) && defined(__LP64__)
-    void *disc = ptrauth_string_discriminator("pc");
-    uint32_t user_bits = ts->__opaque_flags & 0xff000000u;
-    if (!(ts->__opaque_flags & 0x4u) && user_bits) {
-        disc = ptrauth_blend_discriminator((void *)(uintptr_t)user_bits, disc);
+    if (pc && !(ts->__opaque_flags & __DARWIN_ARM_THREAD_STATE64_FLAGS_NO_PTRAUTH)) {
+        ptrauth_extra_data_t disc = ptrauth_string_discriminator("pc");
+        uint32_t user_bits = ts->__opaque_flags & __DARWIN_ARM_THREAD_STATE64_USER_DIVERSIFIER_MASK;
+        if (user_bits) {
+            disc = ptrauth_blend_discriminator((void *)(unsigned long)user_bits, disc);
+        }
+        ts->__opaque_pc = ptrauth_sign_unauthenticated((void *)pc, ptrauth_key_process_independent_code, disc);
+    } else {
+        ts->__opaque_pc = (void *)pc;
     }
-    ts->__opaque_pc = ptrauth_sign_unauthenticated((void *)pc, ptrauth_key_process_independent_code, disc);
+    ts->__opaque_flags &= ~__DARWIN_ARM_THREAD_STATE64_FLAGS_KERNEL_SIGNED_PC;
 #else
     ts->__pc = (uint64_t)pc;
 #endif
@@ -1089,14 +1068,29 @@ void core_svc_arm_oz_hwforge(const void *mh, const char *path) {
     if (!mh || !path || strstr(path, "OZLivenessSDK") == NULL) return;
     core_rebind_image_t img;
     core_rebind_parse_image(&img, mh);
-    if (!img.has_uuid || memcmp(img.uuid, kOzLivenessUuid, 16) != 0) return;
 
-    uintptr_t site = (uintptr_t)mh + CORE_OZ_SVC_THUNK_OFF;
-    uint32_t insn0 = 0, insn1 = 0;
-    memcpy(&insn0, (const void *)site, 4);
-    memcpy(&insn1, (const void *)(site + 4), 4);
-    if (insn0 != 0xaa0303f0u || insn1 != CORE_ARM64_SVC_80) {
-        svc_logf("OZ_HWFORGE_MISMATCH i0=%#x i1=%#x", insn0, insn1);
+    uintptr_t site = 0;
+    if (img.has_uuid && memcmp(img.uuid, kOzLivenessUuid, 16) == 0) {
+        uintptr_t cand = (uintptr_t)mh + CORE_OZ_SVC_THUNK_OFF;
+        uint32_t insn0 = 0, insn1 = 0;
+        memcpy(&insn0, (const void *)cand, 4);
+        memcpy(&insn1, (const void *)(cand + 4), 4);
+        if (insn0 == 0xaa0303f0u && insn1 == CORE_ARM64_SVC_80) {
+            site = cand;
+        }
+    }
+    if (site == 0) {
+        uint64_t text_va = 0, text_sz = 0, code_va = 0, code_sz = 0;
+        size_t found_off = 0;
+        if (find_code_section((const struct mach_header_64 *)mh, (intptr_t)img.slide,
+                              &text_va, &text_sz, &code_va, &code_sz) &&
+            core_svc_find_mov_x16_x3_svc80((const uint8_t *)(uintptr_t)code_va,
+                                           (size_t)code_sz, &found_off)) {
+            site = (uintptr_t)(code_va + found_off);
+        }
+    }
+    if (site == 0) {
+        svc_logf("OZ_HWFORGE_NOTFOUND %s", path);
         return;
     }
 

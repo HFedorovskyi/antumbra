@@ -8,9 +8,13 @@
 #include <dlfcn.h>
 #include <sys/stat.h>
 #include <paths.h>
+#include <time.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <util.h>
 #include <ptrauth.h>
 #include <os/lock.h>
+#include "../../corenext/src/policy/crash_guard.h"
 #include <libjailbreak/jbclient_xpc.h>
 #include <libjailbreak/codesign.h>
 #include <libjailbreak/jbroot.h>
@@ -186,11 +190,26 @@ static int dyld_dladdr_hook(void *dyld, const void *addr, Dl_info *info)
 	return r;
 }
 
-static uint32_t cn_raw_dyld_count(void) { return dyld_image_count_orig(gActiveAPIs); }
-static const char *cn_raw_dyld_name(uint32_t idx) { return dyld_get_image_name_orig(gActiveAPIs, idx); }
-static const void *cn_raw_dyld_hdr(uint32_t idx) { return dyld_get_image_header_orig(gActiveAPIs, idx); }
-static intptr_t cn_raw_dyld_slide(uint32_t idx) { return dyld_get_image_slide_orig(gActiveAPIs, idx); }
-static int cn_raw_dladdr(const void *addr, void *info) { return dyld_dladdr_orig(gActiveAPIs, addr, (Dl_info *)info); }
+static uint32_t cn_raw_dyld_count(void) {
+	void *obj = gActiveAPIs ? (void *)gActiveAPIs : (void *)gAnyDyldObj;
+	return (obj && dyld_image_count_orig) ? dyld_image_count_orig(obj) : _dyld_image_count();
+}
+static const char *cn_raw_dyld_name(uint32_t idx) {
+	void *obj = gActiveAPIs ? (void *)gActiveAPIs : (void *)gAnyDyldObj;
+	return (obj && dyld_get_image_name_orig) ? dyld_get_image_name_orig(obj, idx) : _dyld_get_image_name(idx);
+}
+static const void *cn_raw_dyld_hdr(uint32_t idx) {
+	void *obj = gActiveAPIs ? (void *)gActiveAPIs : (void *)gAnyDyldObj;
+	return (obj && dyld_get_image_header_orig) ? dyld_get_image_header_orig(obj, idx) : _dyld_get_image_header(idx);
+}
+static intptr_t cn_raw_dyld_slide(uint32_t idx) {
+	void *obj = gActiveAPIs ? (void *)gActiveAPIs : (void *)gAnyDyldObj;
+	return (obj && dyld_get_image_slide_orig) ? dyld_get_image_slide_orig(obj, idx) : _dyld_get_image_vmaddr_slide(idx);
+}
+static int cn_raw_dladdr(const void *addr, void *info) {
+	void *obj = gActiveAPIs ? (void *)gActiveAPIs : (void *)gAnyDyldObj;
+	return (obj && dyld_dladdr_orig) ? dyld_dladdr_orig(obj, addr, (Dl_info *)info) : dladdr(addr, (Dl_info *)info);
+}
 
 void *(*dyld_dlsym_orig)(void *dyld, void *handle, const char *name);
 void *dyld_dlsym_hook(void *dyld, void *handle, const char *name)
@@ -322,50 +341,75 @@ static bool is_excluded_jb_binary(const char *path)
 	return false;
 }
 
-static bool should_use_corenext_shim(void)
+static const char *cn_jbroot_path(const char *rel, char *buf, size_t cap)
 {
-	if (access(JBROOT_PATH("/basebin/.safe_mode"), F_OK) == 0) {
+	if (!rel || !buf || cap == 0) return NULL;
+	const char *root = (JB_RootPath && JB_RootPath[0] == '/') ? JB_RootPath : "/var/jb";
+	size_t rlen = strlen(root);
+	while (rlen > 1 && root[rlen - 1] == '/') rlen--;
+	int n = snprintf(buf, cap, "%.*s%s", (int)rlen, root, rel);
+	return (n > 0 && (size_t)n < cap) ? buf : NULL;
+}
+
+static bool eval_corenext_guard(core_guard_decision_t *out_dec, core_guard_state_t *out_state)
+{
+	core_guard_decision_t dec = {
+		.use_corenext = false,
+		.suppress_tweakloader = false,
+		.state_dirty = false,
+		.tier = CORE_GUARD_TIER_OFF,
+	};
+	if (out_dec) *out_dec = dec;
+	char safe_mode_path[PATH_MAX];
+	if (cn_jbroot_path("/basebin/.safe_mode", safe_mode_path, sizeof(safe_mode_path)) &&
+	    access(safe_mode_path, F_OK) == 0) {
 		return false;
 	}
 	if (gExecutablePath[0] == '\0' || is_excluded_jb_binary(gExecutablePath)) {
 		return false;
 	}
-	if (access("/var/jb/basebin/CoreNext.dylib", F_OK) != 0) {
+	char corenext_path[PATH_MAX];
+	if (!cn_jbroot_path("/basebin/CoreNext.dylib", corenext_path, sizeof(corenext_path)) ||
+	    access(corenext_path, F_OK) != 0) {
 		return false;
 	}
-	int fd = open("/var/jb/basebin/corenext_targets.txt", O_RDONLY);
-	if (fd < 0) {
-		return false;
+	char targets_path[PATH_MAX];
+	char defaults_buf[8192];
+	defaults_buf[0] = '\0';
+	if (cn_jbroot_path("/basebin/corenext_targets.txt", targets_path, sizeof(targets_path))) {
+		int fd = open(targets_path, O_RDONLY);
+		if (fd >= 0) {
+			ssize_t n = read(fd, defaults_buf, sizeof(defaults_buf) - 1);
+			close(fd);
+			if (n > 0) defaults_buf[n] = '\0';
+		}
 	}
-	char buf[4096];
-	ssize_t n = read(fd, buf, sizeof(buf) - 1);
-	close(fd);
-	if (n <= 0) {
-		return false;
-	}
-	buf[n] = '\0';
 
-	bool matched = false;
-	char *p = buf;
-	while (*p) {
-		char *line = p;
-		while (*p && *p != '\n' && *p != '\r') p++;
-		if (*p) *p++ = '\0';
-		while (*line == ' ' || *line == '\t') line++;
-		size_t len = strlen(line);
-		while (len > 0 && (line[len - 1] == ' ' || line[len - 1] == '\t')) {
-			line[--len] = '\0';
-		}
-		if (len == 0 || line[0] == '#') continue;
-		if (line[0] == '!') {
-			if (len > 1 && strstr(gExecutablePath, line + 1) != NULL) {
-				return false;
-			}
-		} else if (!matched && strstr(gExecutablePath, line) != NULL) {
-			matched = true;
+	char ov_path[PATH_MAX];
+	char ov_buf[16384];
+	ov_buf[0] = '\0';
+	if (cn_jbroot_path("/var/mobile/Library/Preferences/me.fedorovskyi.antumbra.targets.txt", ov_path, sizeof(ov_path))) {
+		int fd = open(ov_path, O_RDONLY);
+		if (fd >= 0) {
+			ssize_t n = read(fd, ov_buf, sizeof(ov_buf) - 1);
+			close(fd);
+			if (n > 0) ov_buf[n] = '\0';
 		}
 	}
-	return matched;
+
+	if (defaults_buf[0] == '\0' && ov_buf[0] == '\0') {
+		return false;
+	}
+
+	core_rule_eval_t ev = core_target_rule_eval_layers(defaults_buf, ov_buf[0] ? ov_buf : NULL, gExecutablePath);
+	if (ev.mode == CORE_RULE_NONE || ev.mode == CORE_RULE_OFF) {
+		return false;
+	}
+
+	dec = core_guard_begin_launch_ex(getenv("HOME"), ev.mode, ev.reset_epoch,
+	                                 (int64_t)time(NULL), (int32_t)getpid(), out_state);
+	if (out_dec) *out_dec = dec;
+	return dec.use_corenext;
 }
 
 bool should_enable_tweaks(void)
@@ -658,13 +702,32 @@ __attribute__((constructor)) static void initializer(void)
 			litehook_hook_function(necp_session_action, necp_session_action_hook);
 		}
 #endif
-		// Load CoreNext stealth-shim when configured, otherwise stock TweakLoader.dylib
-		if (should_use_corenext_shim()) {
+		// Load CoreNext stealth-shim when configured, otherwise honor guard suppression or stock TweakLoader.dylib
+		core_guard_decision_t cn_dec;
+		core_guard_state_t cn_state;
+		memset(&cn_state, 0, sizeof(cn_state));
+		if (eval_corenext_guard(&cn_dec, &cn_state)) {
 			unsetenv("DYLD_INSERT_LIBRARIES");
 			unsetenv("DISABLE_TWEAKS");
 			unsetenv("_MSSafeMode");
 			unsetenv("_SafeMode");
-			void *cnHandle = dlopen("/var/jb/basebin/CoreNext.dylib", RTLD_NOW);
+			setenv("__CN_TIER", core_guard_tier_name(cn_dec.tier), 1);
+			if (JB_RootPath && JB_RootPath[0] == '/') {
+				setenv("__CN_JB_ROOT", JB_RootPath, 1);
+			}
+			setenv("__CN_DYLD_MODE", gActiveAPIs ? "gAPIs" : (gAnyDyldObj ? "gDyld" : "none"), 1);
+			if (cn_state.start_sec > 0) {
+				char start_buf[32];
+				snprintf(start_buf, sizeof(start_buf), "%lld", (long long)cn_state.start_sec);
+				setenv("__CN_GUARD_START", start_buf, 1);
+			}
+			char corenext_dylib_path[PATH_MAX];
+			const char *cn_load_path = cn_jbroot_path("/basebin/CoreNext.dylib", corenext_dylib_path, sizeof(corenext_dylib_path));
+			void *cnHandle = cn_load_path ? dlopen(cn_load_path, RTLD_NOW) : NULL;
+			unsetenv("__CN_TIER");
+			unsetenv("__CN_JB_ROOT");
+			unsetenv("__CN_DYLD_MODE");
+			unsetenv("__CN_GUARD_START");
 			if (cnHandle) {
 				void *(*sym_fn)(void *, void *, const char *) = (void *(*)(void *, void *, const char *))dyld_dlsym_orig;
 				void *dyld_this = (void *)gAnyDyldObj;
@@ -701,9 +764,16 @@ __attribute__((constructor)) static void initializer(void)
 				g_cn_dlsym_stealth = (sym_fn && dyld_this) ? sym_fn(dyld_this, cnHandle, "core_next_dlsym_stealth") : dlsym(cnHandle, "core_next_dlsym_stealth");
 			}
 		}
+		else if (cn_dec.suppress_tweakloader) {
+			unsetenv("DYLD_INSERT_LIBRARIES");
+			unsetenv("DISABLE_TWEAKS");
+			unsetenv("_MSSafeMode");
+			unsetenv("_SafeMode");
+		}
 		else if (should_enable_tweaks()) {
-			const char *tweakLoaderPath = "/var/jb/usr/lib/TweakLoader.dylib";
-			if (access(tweakLoaderPath, F_OK) == 0) {
+			char tl_buf[PATH_MAX];
+			const char *tweakLoaderPath = cn_jbroot_path("/usr/lib/TweakLoader.dylib", tl_buf, sizeof(tl_buf));
+			if (tweakLoaderPath && access(tweakLoaderPath, F_OK) == 0) {
 				void *tweakLoaderHandle = dlopen(tweakLoaderPath, RTLD_NOW);
 				if (tweakLoaderHandle != NULL) {
 					dlclose(tweakLoaderHandle);

@@ -28,6 +28,7 @@ else
 fi
 
 C_CORE_SRCS=(
+    corenext/src/policy/crash_guard.c
     corenext/src/policy/path_norm.c
     corenext/src/policy/sysctl_tracker.c
     corenext/src/policy/vm_guard.c
@@ -58,6 +59,7 @@ SHIM_SRCS=(
     systemhook-shim/deps/libjailbreak/inline_svc.S
     systemhook-shim/deps/libjailbreak/hookd.c
     systemhook-shim/deps/litehook/litehook.c
+    corenext/src/policy/crash_guard.c
 )
 
 run_test() {
@@ -72,7 +74,7 @@ run_test() {
 build_corenext() {
     mkdir -p corenext/build
     "$IOS_CLANG" \
-        -target arm64-apple-ios14.0 -isysroot "$IOS_SDK" \
+        -arch arm64 -arch arm64e -miphoneos-version-min=15.0 -isysroot "$IOS_SDK" \
         -O2 -Wall -Wextra -Werror -fobjc-arc \
         -Icorenext/include -Icorenext/src \
         -dynamiclib -framework Foundation \
@@ -101,15 +103,34 @@ build_shim() {
     ls -lh systemhook-shim/build/antumbra-systemhook.dylib
 }
 
+build_prefs() {
+    mkdir -p prefs/build/AntumbraPrefs.bundle
+    "$IOS_CLANG" \
+        -arch arm64 -arch arm64e \
+        -miphoneos-version-min=15.0 \
+        -isysroot "$IOS_SDK" \
+        -O2 -Wall -Wextra -Werror -fobjc-arc \
+        -Iprefs/src -Icorenext/include \
+        -bundle -framework Foundation -framework UIKit -lobjc \
+        -o prefs/build/AntumbraPrefs.bundle/AntumbraPrefs \
+        prefs/src/AntumbraPrefs.m corenext/src/policy/crash_guard.c
+    "$IOS_LDID" -S prefs/build/AntumbraPrefs.bundle/AntumbraPrefs
+    cp prefs/Resources/Info.plist prefs/build/AntumbraPrefs.bundle/Info.plist
+    cp prefs/Resources/icon*.png prefs/build/AntumbraPrefs.bundle/
+    ls -lh prefs/build/AntumbraPrefs.bundle/AntumbraPrefs
+}
+
 case "${1:-deb}" in
     test) run_test ;;
     corenext) build_corenext ;;
     shim) build_shim ;;
+    prefs) build_prefs ;;
     deb)
         run_test
         build_corenext
         build_shim
-        bash "$ROOT/packaging/build_deb.sh" "${2:-5.0.0}"
+        build_prefs
+        bash "$ROOT/packaging/build_deb.sh" "${2:-5.1.0}"
         ;;
-    *) echo "usage: $0 [test|corenext|shim|deb [version]]" >&2; exit 2 ;;
+    *) echo "usage: $0 [test|corenext|shim|prefs|deb [version]]" >&2; exit 2 ;;
 esac

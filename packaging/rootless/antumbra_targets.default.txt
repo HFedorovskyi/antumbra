@@ -1,4 +1,8 @@
 # Antumbra 5.0 (CoreNext Stealth-Shim) target rules
-# One path substring per line; prefix with ! to exclude.
+# One path substring per line:
+#   path            -> Auto mode (starts Hardened; Crash-Loop Guard falls back Standard -> Off)
+#   @standard:path  -> Pin Standard stealth (non-destructive; no __TEXT / HW-BP)
+#   @hardened:path  -> Pin Hardened stealth (SVC + DSC slots + HW-BP + adapters)
+#   !path / @off:path -> Exclude from CoreNext (stock TweakLoader policy applies)
 /var/containers/Bundle/Application/
 !/PlugIns/

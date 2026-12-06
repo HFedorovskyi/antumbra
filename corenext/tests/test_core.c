@@ -2,10 +2,12 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "../include/core_config.h"
 #include "../src/adapters/purelive_adapter.h"
 #include "../src/hook/macho_rebind.h"
 #include "../src/hook/pointer_stealth.h"
 #include "../src/hook/slot_redirector.h"
+#include "../src/policy/crash_guard.h"
 #include "../src/policy/path_norm.h"
 #include "../src/policy/sysctl_tracker.h"
 #include "../src/policy/vm_guard.h"
@@ -296,6 +298,165 @@ static void test_svc_stub_encoding(void) {
     assert(stored_tramp == tramp_va);
 }
 
+static void test_crash_guard_and_profiles(void) {
+    core_profile_t std_prof = core_profile_default_standard();
+    core_profile_t hrd_prof = core_profile_default_stealth();
+    assert(std_prof.mode == CORE_MODE_STANDARD);
+    assert(!std_prof.hook_mainexe_svc && !std_prof.hook_framework_svc);
+    assert(!std_prof.hook_dsc_slots && !std_prof.hook_hw_bp);
+    assert(!std_prof.adapter_purelive);
+    assert(std_prof.path_canonicalize && std_prof.sysctl_oid_track &&
+           std_prof.vm_protect_guard && std_prof.dlsym_stealth);
+    assert(hrd_prof.mode == CORE_MODE_HARDENED);
+    assert(hrd_prof.hook_mainexe_svc && hrd_prof.hook_framework_svc &&
+           hrd_prof.hook_dsc_slots && hrd_prof.hook_hw_bp && hrd_prof.adapter_purelive);
+
+    const char *rules =
+        "# comment\n"
+        "/var/containers/Bundle/Application/\n"
+        "@standard:/SoftBank.app/\n"
+        "@hardened:/StrictBank.app/\n"
+        "!/PlugIns/\n"
+        "@off:/SkippedApp.app/\n";
+    assert(core_target_rule_eval_buf(rules, "/var/containers/Bundle/Application/X/Foo.app/Foo") == CORE_RULE_AUTO);
+    assert(core_target_rule_eval_buf(rules, "/var/containers/Bundle/Application/X/SoftBank.app/SoftBank") == CORE_RULE_STANDARD);
+    assert(core_target_rule_eval_buf(rules, "/var/containers/Bundle/Application/X/StrictBank.app/StrictBank") == CORE_RULE_HARDENED);
+    assert(core_target_rule_eval_buf(rules, "/var/containers/Bundle/Application/X/SoftBank.app/PlugIns/Ext") == CORE_RULE_OFF);
+    assert(core_target_rule_eval_buf(rules, "/var/containers/Bundle/Application/X/SkippedApp.app/SkippedApp") == CORE_RULE_OFF);
+    assert(core_target_rule_eval_buf(rules, "/usr/libexec/rtcreportingd") == CORE_RULE_NONE);
+
+    char gpath[256];
+    assert(core_guard_build_path("/var/mobile/Containers/Data/Application/123/", gpath, sizeof(gpath)));
+    assert(strcmp(gpath, "/var/mobile/Containers/Data/Application/123/Library/Application Support/Antumbra/cn_guard.txt") == 0);
+
+    core_guard_state_t st;
+    core_guard_state_init(&st);
+
+    /* Launch 1: unknown app starts in Hardened. */
+    core_guard_decision_t d1 = core_guard_evaluate_launch(&st, CORE_RULE_AUTO, 1000, 101);
+    assert(d1.use_corenext && d1.suppress_tweakloader && d1.tier == CORE_GUARD_TIER_HARDENED);
+    assert(st.strikes == 0 && st.start_sec == 1000 && st.healthy == 0);
+
+    /* Launch 2 after immediate crash (0s lived): 1 strike, stays Hardened. */
+    core_guard_decision_t d2 = core_guard_evaluate_launch(&st, CORE_RULE_AUTO, 1005, 102);
+    assert(d2.use_corenext && d2.tier == CORE_GUARD_TIER_HARDENED);
+    assert(st.strikes == 1);
+
+    /* Launch 3 after second short crash: 2 strikes -> auto-downgrade to Standard, strikes reset. */
+    core_guard_decision_t d3 = core_guard_evaluate_launch(&st, CORE_RULE_AUTO, 1010, 103);
+    assert(d3.use_corenext && d3.tier == CORE_GUARD_TIER_STANDARD);
+    assert(st.strikes == 0 && strcmp(st.reason, "hardened_crash_loop") == 0);
+
+    /* Round-trip serialization/parsing check */
+    char ser[1024];
+    core_guard_state_t parsed;
+    assert(core_guard_format(&st, ser, sizeof(ser)));
+    assert(core_guard_parse(ser, &parsed));
+    assert(parsed.tier == CORE_GUARD_TIER_STANDARD && parsed.start_sec == 1010 && parsed.last_pid == 103);
+    assert(strcmp(parsed.reason, "hardened_crash_loop") == 0);
+
+    /* Stale PID/start mark_alive is ignored; matching PID/start marks healthy & resets strikes */
+    assert(!core_guard_mark_alive_state(&parsed, 1005, 103, 1025));
+    assert(!core_guard_mark_alive_state(&parsed, 1010, 999, 1025));
+    assert(core_guard_mark_alive_state(&parsed, 1010, 103, 1021));
+    assert(parsed.healthy == 1 && parsed.alive_sec == 1021);
+
+    /* Next launch stays in stabilized Standard with 0 strikes */
+    core_guard_decision_t d4 = core_guard_evaluate_launch(&parsed, CORE_RULE_AUTO, 1100, 104);
+    assert(d4.use_corenext && d4.tier == CORE_GUARD_TIER_STANDARD && parsed.strikes == 0);
+
+    /* Two short crashes in Standard -> auto-disabled (OFF), TweakLoader suppressed */
+    core_guard_decision_t d5 = core_guard_evaluate_launch(&parsed, CORE_RULE_AUTO, 1103, 105);
+    assert(d5.use_corenext && d5.tier == CORE_GUARD_TIER_STANDARD && parsed.strikes == 1);
+    core_guard_decision_t d6 = core_guard_evaluate_launch(&parsed, CORE_RULE_AUTO, 1106, 106);
+    assert(!d6.use_corenext && d6.suppress_tweakloader && d6.tier == CORE_GUARD_TIER_OFF);
+    assert(parsed.blocked == 1 && strcmp(parsed.reason, "standard_crash_loop") == 0);
+
+    /* Subsequent launch in Auto remains blocked without crash loop */
+    core_guard_decision_t d7 = core_guard_evaluate_launch(&parsed, CORE_RULE_AUTO, 1200, 107);
+    assert(!d7.use_corenext && d7.suppress_tweakloader && d7.tier == CORE_GUARD_TIER_OFF);
+
+    /* Changing rule explicitly to @standard resets block and re-arms at Standard */
+    core_guard_decision_t d8 = core_guard_evaluate_launch(&parsed, CORE_RULE_STANDARD, 1300, 108);
+    assert(d8.use_corenext && d8.tier == CORE_GUARD_TIER_STANDARD);
+    assert(parsed.blocked == 0 && parsed.strikes == 0);
+
+    /* Layered config + @disabled + @default:standard + @reset_epoch */
+    const char *defs = "/var/containers/Bundle/Application/\n!/PlugIns/\n";
+    const char *ovs =
+        "@default:standard\n"
+        "@reset_epoch:42\n"
+        "@hardened:/StrictBank.app/\n"
+        "!/Sparkasse.app/\n";
+    const char *app_any = "/var/containers/Bundle/Application/A/Other.app/Other";
+    const char *app_hard = "/var/containers/Bundle/Application/B/StrictBank.app/StrictBank";
+    const char *app_spk = "/var/containers/Bundle/Application/C/Sparkasse.app/Sparkasse";
+    core_rule_eval_t e1 = core_target_rule_eval_layers(defs, ovs, app_any);
+    assert(e1.mode == CORE_RULE_STANDARD && e1.reset_epoch == 42);
+    core_rule_eval_t e2 = core_target_rule_eval_layers(defs, ovs, app_hard);
+    assert(e2.mode == CORE_RULE_HARDENED && e2.reset_epoch == 42);
+    core_rule_eval_t e3 = core_target_rule_eval_layers(defs, ovs, app_spk);
+    assert(e3.mode == CORE_RULE_OFF);
+    core_rule_eval_t e4 = core_target_rule_eval_layers(defs, "@disabled\n@hardened:/StrictBank.app/\n", app_hard);
+    assert(e4.mode == CORE_RULE_OFF);
+
+    /* Bumping reset_epoch clears blocked state cleanly */
+    core_guard_evaluate_launch_ex(&parsed, CORE_RULE_STANDARD, 10, 1400, 109);
+    core_guard_evaluate_launch_ex(&parsed, CORE_RULE_STANDARD, 10, 1402, 110);
+    core_guard_decision_t d_blk = core_guard_evaluate_launch_ex(&parsed, CORE_RULE_STANDARD, 10, 1404, 111);
+    assert(!d_blk.use_corenext && parsed.blocked == 1);
+    core_guard_decision_t d_rst = core_guard_evaluate_launch_ex(&parsed, CORE_RULE_STANDARD, 42, 1410, 112);
+    assert(d_rst.use_corenext && parsed.blocked == 0 && parsed.strikes == 0 && parsed.reset_epoch == 42);
+}
+
+static void test_portability_and_heuristics(void) {
+    /* Dynamic JB root registration covers custom preboot/rootless prefixes cleanly */
+    assert(!core_path_is_restricted("/custom/jbroot/usr/lib/TweakLoader.dylib"));
+    core_path_set_jb_root("/custom/jbroot/");
+    assert(core_path_is_restricted("/custom/jbroot/usr/lib/TweakLoader.dylib"));
+    assert(core_path_is_restricted("/private/custom/jbroot/bin/bash") == false);
+    core_path_set_jb_root("/private/var/containers/Bundle/jbroot-XYZ");
+    assert(core_path_is_restricted("/var/containers/Bundle/jbroot-XYZ/basebin/CoreNext.dylib"));
+    assert(core_path_is_restricted("/private/var/containers/Bundle/jbroot-XYZ/usr/lib/TweakLoader.dylib"));
+    core_path_set_jb_root(NULL);
+    assert(!core_path_is_restricted("/custom/jbroot/usr/lib/TweakLoader.dylib"));
+
+    /* Obfuscated SVC pattern detection & OZ mov x16, x3; svc #0x80 scanner */
+    uint32_t obf_code[6] = {
+        0xd503201fU,       /* nop */
+        0xaa0303f0U,       /* mov x16, x3 */
+        CORE_ARM64_SVC_80, /* svc #0x80 */
+        CORE_ARM64_RET,
+        0xaa0003e0U,
+        CORE_ARM64_SVC_80,
+    };
+    core_svc_hit_t hits[8];
+    size_t n = core_scan_svc_instructions((const uint8_t *)obf_code, sizeof(obf_code), hits, 8);
+    assert(n == 2);
+    size_t obf_off = 999;
+    assert(core_svc_image_is_obfuscated((const uint8_t *)obf_code, sizeof(obf_code), hits, n, &obf_off));
+    assert(obf_off == 8);
+
+    size_t oz_off = 999;
+    assert(core_svc_find_mov_x16_x3_svc80((const uint8_t *)obf_code, sizeof(obf_code), &oz_off));
+    assert(oz_off == 4);
+
+    /* Synthetic encrypted Mach-O header check */
+    uint8_t mh_buf[128];
+    memset(mh_buf, 0, sizeof(mh_buf));
+    core_mach_header64_t *mh = (core_mach_header64_t *)mh_buf;
+    mh->magic = CORE_MH_MAGIC_64;
+    mh->ncmds = 1;
+    mh->sizeofcmds = 24;
+    uint32_t *enc = (uint32_t *)(mh_buf + 32);
+    enc[0] = 0x2cu; /* LC_ENCRYPTION_INFO_64 */
+    enc[1] = 24u;
+    enc[4] = 1u;    /* cryptid = 1 */
+    assert(core_macho_is_encrypted(mh_buf));
+    enc[4] = 0u;
+    assert(!core_macho_is_encrypted(mh_buf));
+}
+
 int main(void) {
     test_path_norm_and_mounts();
     test_sysctl_tracker();
@@ -304,6 +465,8 @@ int main(void) {
     test_pointer_stealth_and_diag_ring();
     test_macho_rebind_and_purelive_uuid();
     test_svc_stub_encoding();
+    test_crash_guard_and_profiles();
+    test_portability_and_heuristics();
     puts("core-next unit tests: all assertions passed");
     return 0;
 }

@@ -2,6 +2,7 @@ Package: me.fedorovskyi.antumbra
 Name: Antumbra
 Pre-Depends: dpkg
 Depends: firmware (>= 15.0)
+Recommends: preferenceloader
 Provides: me.jjolano.shadow
 Replaces: me.jjolano.shadow, me.jjolano.shadow.beta, me.jjolano.shadow.legacy, me.fedorovskyi.shadow, me.fedorovskyi.shadow.legacy
 Conflicts: me.jjolano.shadow, me.jjolano.shadow.beta, me.jjolano.shadow.legacy, me.fedorovskyi.shadow, me.fedorovskyi.shadow.legacy

@@ -8,6 +8,7 @@
 #include <stdatomic.h>
 #include <string.h>
 
+#include "../../include/core_pac.h"
 #include "../policy/path_norm.h"
 
 static core_diag_ring_t *g_objc_diag = NULL;
@@ -79,7 +80,8 @@ bool core_objc_is_hidden_image_path(const char *path) {
            strstr(path, "Substrate") != NULL ||
            strstr(path, "libsandy") != NULL ||
            strstr(path, "libroot") != NULL ||
-           strstr(path, "Shadow") != NULL;
+           strstr(path, "Shadow") != NULL ||
+           strstr(path, "Antumbra") != NULL;
 }
 
 bool core_objc_is_hidden_class(Class cls) {
@@ -90,7 +92,7 @@ bool core_objc_is_hidden_class(Class cls) {
 
 const void *core_objc_lookup_orig_imp(const void *hook_addr) {
     if (!hook_addr) return NULL;
-    uintptr_t stripped = ((uintptr_t)hook_addr) & 0x7fffffffffULL;
+    uintptr_t stripped = core_strip_ptr(hook_addr);
     size_t cnt = atomic_load_explicit(&g_swizzle_cnt, memory_order_acquire);
     if (cnt > CORE_MAX_SWIZZLES) cnt = CORE_MAX_SWIZZLES;
     for (size_t i = 0; i < cnt; i++) {
@@ -497,7 +499,7 @@ static void record_swizzle(IMP repl, IMP orig) {
     os_unfair_lock_lock(&g_swizzle_lock);
     size_t idx = atomic_load_explicit(&g_swizzle_cnt, memory_order_relaxed);
     if (idx < CORE_MAX_SWIZZLES) {
-        g_swizzles[idx].hook_stripped = ((uintptr_t)repl) & 0x7fffffffffULL;
+        g_swizzles[idx].hook_stripped = core_strip_ptr((const void *)repl);
         g_swizzles[idx].orig_imp = (const void *)orig;
         atomic_store_explicit(&g_swizzle_cnt, idx + 1, memory_order_release);
     }
