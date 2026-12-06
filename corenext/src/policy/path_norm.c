@@ -235,7 +235,7 @@ static void scrub_bounded_path(void *buf, int total_len, size_t off, bool check_
     size_t cap = avail < 1024U ? avail : 1024U;
     char *p = (char *)buf + off;
     /* Require NUL termination inside buffer before evaluating path rules */
-    if (strnlen(p, cap) >= cap) return;
+    if (memchr(p, '\0', cap) == NULL) return;
     if (p[0] == '\0') return;
     bool hit = check_hidden_img ? core_path_is_hidden_image(p) : core_path_is_restricted(p);
     if (hit) {

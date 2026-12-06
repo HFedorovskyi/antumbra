@@ -475,7 +475,7 @@ static void test_sockaddr_and_proc_info_scrub(void) {
     assert(!core_sockaddr_is_restricted_probe(&sin, sizeof(sin)));
 
     sin.sin_port = htons(27042);
-    sin.sin_addr.s_addr = inet_addr("8.8.8.8");
+    sin.sin_addr.s_addr = htonl(0x08080808U);
     assert(!core_sockaddr_is_restricted_probe(&sin, sizeof(sin)));
 
     struct sockaddr_in6 sin6;
