@@ -17,7 +17,7 @@ prefs:
 	$(MAKE) -C prefs
 
 deb: corenext shim prefs
-	./packaging/build_deb.sh $(VERSION)
+	bash ./packaging/build_deb.sh $(VERSION)
 
 clean:
 	$(MAKE) -C corenext clean

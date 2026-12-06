@@ -9,7 +9,7 @@
   <img alt="Platform" src="https://img.shields.io/badge/iOS-15.0%20--%2018.6.2-0A84FF?style=flat-square">
   <img alt="Jailbreak" src="https://img.shields.io/badge/Dopamine-3.x%20Rootless-5E5CE6?style=flat-square">
   <img alt="Package" src="https://img.shields.io/badge/Package-me.fedorovskyi.antumbra%205.1.0-30D158?style=flat-square">
-  <img alt="Suite" src="https://img.shields.io/badge/Verified%20Suite-14%2F14%20%7C%2068%2F69%20Apps-FF9F0A?style=flat-square">
+  <img alt="Suite" src="https://img.shields.io/badge/Verified%20Suite-14%2F14%20%7C%2068%2F73%20Apps-FF9F0A?style=flat-square">
   <img alt="License" src="https://img.shields.io/badge/License-BSD--3--Clause%20%2B%20MIT-8E8E93?style=flat-square">
 </p>
 
@@ -61,11 +61,12 @@ flowchart LR
 ### Verified Coverage (iPhone 11, iOS 18.6.2, Dopamine 3.0.13)
 
 * **Primary Hardened Benchmark (`14 / 14` passing — `alive=True`, active UI, zero crashes)**:
-  `Wise`, `Binance`, `PayPal`, `Kaspi.kz`, `bcc.kz`, `S-ID-Check`, `ZEN.COM`, `monobank`, `Дія`, `TF Bank`, `bonify`, `Profee`, `Дурак`, `Revolut`.
-* **Extended Real-World App Sweep (`68 / 69` installed user apps — `98.6%`)**:
-  Passes banking, 2FA, retail, crypto, transport, and social apps including `Sparkasse` *(under Dopamine `ProcessBlacklist`)*, `BA-mobil`, `Pokémon TCGP`, `Uber`, `McDonald's` (Global & DE), `Amazon`, `Temu`, `Post & DHL`, `OLX.kz`, `Авито`, `Zoom`, `Authy`, `Google Authenticator`, `Signal`, `Outlook`, `Mein O₂`, `Rheinbahn`, `Free2move`, `Netto plus`, `Getcontact`, `Telegram`, `GitHub`, `Stepik`, `TradingView`, `hh работа`, `YouTube`, `ChatGPT`, `Claude`, `Gemini`, `Grok`, `Microsoft Excel/Word/OneDrive`, `Dropbox`, `MEGA`, `IKEA`, `Facebook`.
-* **Known Remaining Gap (`1 / 69`)**:
-  `S-pushTAN` (`Promon SHIELD` / `pushTanAppx`), which reads `dyld_shared_cache_arm64e*` from disk via an obfuscated gadget in `__TEXT,__const` and exits even on bare Dopamine without tweak injection.
+  `Wise`, `Binance`, `PayPal`, `Kaspi.kz`, `bcc.kz`, `S-ID-Check`, `ZEN.COM`, `monobank`, `Дія`, `TF Bank`, `bonify`, `Profee`, `Дурак` *(Dopamine `ProcessBlacklist`)*, `Revolut`.
+* **5.1.0 Full Installed App Sweep (`68 / 73` user apps running after settle — `93.2%`)**:
+  `65` running under active `CoreNext` (`tier=hardened`), `2` running under Dopamine `ProcessBlacklist` (`Дурак`, `Sparkasse`), `1` running unguarded (`Barcode Data Decoder`). Includes banking, 2FA, retail, crypto, transport, and social apps: `BA-mobil`, `Pokémon TCGP`, `Uber`, `McDonald's` (Global & DE), `Amazon`, `Klarna`, `Temu`, `Post & DHL`, `OLX.kz`, `Авито`, `Zoom`, `Authy`, `Google Authenticator`, `Signal`, `Outlook`, `Mein O₂`, `Rheinbahn`, `Free2move`, `Netto plus`, `Getcontact`, `Telegram`, `GitHub`, `Stepik`, `TradingView`, `hh работа`, `YouTube`, `ChatGPT`, `Claude`, `Gemini`, `Grok`, `Microsoft Excel/Word/OneDrive`, `Dropbox`, `MEGA`, `IKEA`, `Facebook`, `Threads`.
+* **Open Gaps (`5 / 73`)**:
+  * `S-pushTAN` (`Promon SHIELD` / `pushTanAppx`), `Deutsche Bank`, `Chase`, `Apple Support` (`com.apple.supportapp`): exit early and trigger Crash-Loop Guard fallback (`Hardened -> Standard`).
+  * `Clash of Clans` (`com.supercell.magic`): currently in Dopamine `ProcessBlacklist` and exits even with `CoreNext` / `systemhook` bypassed.
 
 ### Install (Rootless Dopamine)
 
@@ -157,11 +158,12 @@ flowchart LR
 ### Проверенное покрытие (iPhone 11, iOS 18.6.2, Dopamine 3.0.13)
 
 * **Основной бенчмарк (`14 / 14` — `alive=True`, живой UI, без крашей)**:
-  `Wise`, `Binance`, `PayPal`, `Kaspi.kz`, `bcc.kz`, `S-ID-Check`, `ZEN.COM`, `monobank`, `Дія`, `TF Bank`, `bonify`, `Profee`, `Дурак`, `Revolut`.
-* **Расширенный прогон установленных приложений (`68 / 69` пользовательских приложений — `98.6%`)**:
-  Работают банки, 2FA, ритейл, крипто, транспорт и соцсети: `Sparkasse` *(под `ProcessBlacklist` Dopamine)*, `BA-mobil`, `Pokémon TCGP`, `Uber`, `McDonald's` (Global и DE), `Amazon`, `Temu`, `Post & DHL`, `OLX.kz`, `Авито`, `Zoom`, `Authy`, `Google Authenticator`, `Signal`, `Outlook`, `Mein O₂`, `Rheinbahn`, `Free2move`, `Netto plus`, `Getcontact`, `Telegram`, `GitHub`, `Stepik`, `TradingView`, `hh работа`, `YouTube`, `ChatGPT`, `Claude`, `Gemini`, `Grok`, `Excel/Word/OneDrive`, `Dropbox`, `MEGA`, `IKEA`, `Facebook` и др.
-* **Известное ограничение (`1 / 69`)**:
-  `S-pushTAN` (`Promon SHIELD` / `pushTanAppx`), который читает `dyld_shared_cache_arm64e*` напрямую с диска через скрытый гаджет в `__TEXT,__const` и завершается даже на голом Dopamine без инжекта твиков.
+  `Wise`, `Binance`, `PayPal`, `Kaspi.kz`, `bcc.kz`, `S-ID-Check`, `ZEN.COM`, `monobank`, `Дія`, `TF Bank`, `bonify`, `Profee`, `Дурак` *(под `ProcessBlacklist` Dopamine)*, `Revolut`.
+* **Полный свит 5.1.0 по установленным приложениям (`68 / 73` работают после старта — `93.2%`)**:
+  `65` работают под активным `CoreNext` (`tier=hardened`), `2` под `ProcessBlacklist` Dopamine (`Дурак`, `Sparkasse`), `1` без guard (`Barcode Data Decoder`). Работают банки, 2FA, ритейл, крипто, транспорт и соцсети: `BA-mobil`, `Pokémon TCGP`, `Uber`, `McDonald's` (Global и DE), `Amazon`, `Klarna`, `Temu`, `Post & DHL`, `OLX.kz`, `Авито`, `Zoom`, `Authy`, `Google Authenticator`, `Signal`, `Outlook`, `Mein O₂`, `Rheinbahn`, `Free2move`, `Netto plus`, `Getcontact`, `Telegram`, `GitHub`, `Stepik`, `TradingView`, `hh работа`, `YouTube`, `ChatGPT`, `Claude`, `Gemini`, `Grok`, `Excel/Word/OneDrive`, `Dropbox`, `MEGA`, `IKEA`, `Facebook`, `Threads`.
+* **Открытые цели (`5 / 73`)**:
+  * `S-pushTAN` (`Promon SHIELD` / `pushTanAppx`), `Deutsche Bank`, `Chase`, `Поддержка` (`com.apple.supportapp`): выходят на старте и переводятся `Crash-Loop Guard` (`Hardened -> Standard`).
+  * `Clash of Clans` (`com.supercell.magic`): находится в `ProcessBlacklist` Dopamine и выходит даже без инжекта `CoreNext`.
 
 ### Установка (Rootless Dopamine)
 
