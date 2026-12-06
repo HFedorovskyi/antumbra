@@ -52,3 +52,20 @@ bool core_svc_encode_stub(uint8_t out_stub[CORE_SVC_STUB_BYTES],
     write_u64_le(out_stub + 32, tramp_entry_va);
     return true;
 }
+
+bool core_svc_has_antitamper_trap(const uint8_t *code_buf, size_t code_size) {
+    if (!code_buf || code_size < 8U) return false;
+    size_t nwords = code_size / 4U;
+    for (size_t i = 0; i + 1U < nwords; i++) {
+        uint32_t w0 = 0, w1 = 0;
+        memcpy(&w0, code_buf + i * 4U, 4U);
+        memcpy(&w1, code_buf + (i + 1U) * 4U, 4U);
+        if (w0 == 0xd4001001U && w1 == 0xf84107f0U) {
+            return true; /* svc #0x80; ldr x16, [sp], #0x10 */
+        }
+        if (w0 == 0xd2800350U && w1 == 0xd4001001U) {
+            return true; /* mov x16, #0x1a; svc #0x80 (inline ptrace) */
+        }
+    }
+    return false;
+}

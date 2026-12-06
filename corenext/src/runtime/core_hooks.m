@@ -4,6 +4,8 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
 #include <mach-o/dyld.h>
 #include <mach-o/dyld_images.h>
 #include <mach-o/loader.h>
@@ -193,6 +195,7 @@ static int (*orig_faccessat)(int, const char *, int, int);
 static int (*orig_unmount)(const char *, int);
 static long (*orig_pathconf)(const char *, int);
 static int (*orig_utimes)(const char *, const struct timeval *);
+static int (*orig_connect)(int, const struct sockaddr *, socklen_t);
 static Class (*orig_objc_getClass)(const char *);
 static Class (*orig_objc_lookUpClass)(const char *);
 static Class (*orig_objc_getMetaClass)(const char *);
@@ -1327,11 +1330,8 @@ static kern_return_t hook_task_get_special_port(task_inspect_t task, int which_p
 
 static int hook_proc_pidinfo(int pid, int flavor, uint64_t arg, void *buffer, int buffersize) {
     int r = orig_proc_pidinfo ? orig_proc_pidinfo(pid, flavor, arg, buffer, buffersize) : -1;
-    if (r >= 0x14 && buffer && (pid == 0 || pid == (int)getpid()) &&
-        (flavor == CORE_PROC_PIDTBSDINFO || flavor == CORE_PROC_PIDTASKALLINFO)) {
-        uint32_t *u32 = (uint32_t *)buffer;
-        u32[0] &= ~(uint32_t)CORE_P_LTRACED;
-        u32[4] = 1U; /* pbi_ppid at offset 0x10 */
+    if (r > 0 && buffer) {
+        core_scrub_proc_info(pid, (int)getpid(), flavor, buffer, r);
     }
     return r;
 }
@@ -1639,6 +1639,16 @@ static int hook___mac_syscall(const char *policy, int call, void *arg) {
     return orig___mac_syscall ? orig___mac_syscall(policy, call, arg) : -1;
 }
 
+static int hook_connect(int socket, const struct sockaddr *address, socklen_t address_len) {
+    if (!g_in_hook && address && is_caller_external((uintptr_t)__builtin_return_address(0)) &&
+        core_sockaddr_is_restricted_probe(address, (uint32_t)address_len)) {
+        log_event("BLOCK_CONNECT", "27042");
+        errno = ECONNREFUSED;
+        return -1;
+    }
+    return orig_connect ? orig_connect(socket, address, address_len) : -1;
+}
+
 static Class hook_objc_getClass(const char *name) {
     Class c = orig_objc_getClass(name);
     return (c && core_objc_is_hidden_class(c)) ? Nil : c;
@@ -1771,6 +1781,8 @@ static const core_rebind_entry_t *get_rebind_table(size_t *out_cnt) {
         ADD_RB("_task_set_exception_ports", hook_task_set_exception_ports, orig_task_set_exception_ports);
         ADD_RB("_task_swap_exception_ports", hook_task_swap_exception_ports, orig_task_swap_exception_ports);
         ADD_RB("___mac_syscall", hook___mac_syscall, orig___mac_syscall);
+        ADD_RB("_connect", hook_connect, orig_connect);
+        ADD_RB("_connect$NOCANCEL", hook_connect, orig_connect);
         ADD_RB("_objc_getClass", hook_objc_getClass, orig_objc_getClass);
         ADD_RB("_objc_lookUpClass", hook_objc_lookUpClass, orig_objc_lookUpClass);
         ADD_RB("_objc_getMetaClass", hook_objc_getMetaClass, orig_objc_getMetaClass);
@@ -1951,6 +1963,7 @@ void core_hooks_init(const core_profile_t *profile,
     orig_task_set_exception_ports = task_set_exception_ports;
     orig_task_swap_exception_ports = task_swap_exception_ports;
     orig___mac_syscall = (int (*)(const char *, int, void *))orig_dlsym(RTLD_DEFAULT, "__mac_syscall");
+    orig_connect = connect;
     orig_objc_getClass = objc_getClass;
     orig_objc_lookUpClass = objc_lookUpClass;
     orig_objc_getMetaClass = objc_getMetaClass;
@@ -2020,6 +2033,7 @@ void core_hooks_init(const core_profile_t *profile,
         register_stealth_sym("_dyld_get_image_vmaddr_slide", (void *)orig_dyld_get_image_vmaddr_slide, (void *)hook_dyld_get_image_vmaddr_slide);
         register_stealth_sym("dladdr", (void *)orig_dladdr, (void *)hook_dladdr);
         register_stealth_sym("__mac_syscall", (void *)orig___mac_syscall, (void *)hook___mac_syscall);
+        register_stealth_sym("connect", (void *)orig_connect, (void *)hook_connect);
         register_stealth_sym("ptrace", (void *)orig_ptrace, (void *)hook_ptrace);
         register_stealth_sym("getppid", (void *)orig_getppid, (void *)hook_getppid);
         register_stealth_sym("csops", (void *)orig_csops, (void *)hook_csops);

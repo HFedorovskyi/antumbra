@@ -1,6 +1,9 @@
+#include <arpa/inet.h>
 #include <assert.h>
+#include <netinet/in.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/socket.h>
 
 #include "../include/core_config.h"
 #include "../src/adapters/purelive_adapter.h"
@@ -457,6 +460,76 @@ static void test_portability_and_heuristics(void) {
     assert(!core_macho_is_encrypted(mh_buf));
 }
 
+static void test_sockaddr_and_proc_info_scrub(void) {
+    struct sockaddr_in sin;
+    memset(&sin, 0, sizeof(sin));
+    sin.sin_family = AF_INET;
+    sin.sin_port = htons(27042);
+    sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    assert(core_sockaddr_is_restricted_probe(&sin, sizeof(sin)));
+
+    sin.sin_addr.s_addr = htonl(INADDR_ANY);
+    assert(core_sockaddr_is_restricted_probe(&sin, sizeof(sin)));
+
+    sin.sin_port = htons(443);
+    assert(!core_sockaddr_is_restricted_probe(&sin, sizeof(sin)));
+
+    sin.sin_port = htons(27042);
+    sin.sin_addr.s_addr = inet_addr("8.8.8.8");
+    assert(!core_sockaddr_is_restricted_probe(&sin, sizeof(sin)));
+
+    struct sockaddr_in6 sin6;
+    memset(&sin6, 0, sizeof(sin6));
+    sin6.sin6_family = AF_INET6;
+    sin6.sin6_port = htons(27042);
+    sin6.sin6_addr.s6_addr[15] = 1; /* ::1 */
+    assert(core_sockaddr_is_restricted_probe(&sin6, sizeof(sin6)));
+
+    memset(&sin6.sin6_addr, 0, sizeof(sin6.sin6_addr));
+    sin6.sin6_addr.s6_addr[10] = 0xff;
+    sin6.sin6_addr.s6_addr[11] = 0xff;
+    sin6.sin6_addr.s6_addr[12] = 127;
+    sin6.sin6_addr.s6_addr[15] = 1;
+    sin6.sin6_port = htons(27043);
+    assert(core_sockaddr_is_restricted_probe(&sin6, sizeof(sin6)));
+
+    sin6.sin6_port = htons(443);
+    assert(!core_sockaddr_is_restricted_probe(&sin6, sizeof(sin6)));
+
+    uint32_t bsd[16];
+    memset(bsd, 0, sizeof(bsd));
+    bsd[0] = 0x20404812U;
+    bsd[4] = 9999U;
+    core_scrub_proc_info(123, 123, 3, bsd, sizeof(bsd));
+    assert((bsd[0] & (0x2U | 0x800U)) == 0U);
+    assert(bsd[4] == 1U);
+
+    uint8_t reg[1272];
+    memset(reg, 0, sizeof(reg));
+    strcpy((char *)(reg + 0xf8), "/private/preboot/9B48/dopamine-ktpz2o/procursus/basebin/systemhook.dylib");
+    core_scrub_proc_info(0, 123, 8, reg, sizeof(reg));
+    assert(reg[0xf8] == '\0');
+
+    strcpy((char *)(reg + 0xf8), "/System/Library/Frameworks/UIKit.framework/UIKit");
+    core_scrub_proc_info(0, 123, 8, reg, sizeof(reg));
+    assert(strcmp((char *)(reg + 0xf8), "/System/Library/Frameworks/UIKit.framework/UIKit") == 0);
+
+    uint8_t vnode[2352];
+    memset(vnode, 0, sizeof(vnode));
+    strcpy((char *)(vnode + 0x98), "/private/preboot/abc/dopamine-ktpz2o/procursus/var/root");
+    strcpy((char *)(vnode + 0x530), "/");
+    core_scrub_proc_info(123, 123, 9, vnode, sizeof(vnode));
+    assert(vnode[0x98] == '\0');
+    assert(strcmp((char *)(vnode + 0x530), "/") == 0);
+
+    uint32_t trap1[3] = { 0xd2800030U, 0xd4001001U, 0xf84107f0U };
+    assert(core_svc_has_antitamper_trap((const uint8_t *)trap1, sizeof(trap1)));
+    uint32_t trap2[2] = { 0xd2800350U, 0xd4001001U };
+    assert(core_svc_has_antitamper_trap((const uint8_t *)trap2, sizeof(trap2)));
+    uint32_t clean_code[3] = { 0xd2800420U, 0xd4001001U, 0xd65f03c0U };
+    assert(!core_svc_has_antitamper_trap((const uint8_t *)clean_code, sizeof(clean_code)));
+}
+
 int main(void) {
     test_path_norm_and_mounts();
     test_sysctl_tracker();
@@ -467,6 +540,7 @@ int main(void) {
     test_svc_stub_encoding();
     test_crash_guard_and_profiles();
     test_portability_and_heuristics();
+    test_sockaddr_and_proc_info_scrub();
     puts("core-next unit tests: all assertions passed");
     return 0;
 }

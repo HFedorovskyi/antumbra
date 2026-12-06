@@ -147,7 +147,32 @@ static void inspect_loaded_image(const struct mach_header *mh, intptr_t slide) {
                               strstr(path, "/TMX") != NULL));
     if (!skip_svc &&
         (mh->filetype == MH_EXECUTE ? g_profile.hook_mainexe_svc : g_profile.hook_framework_svc)) {
-        (void)core_svc_patch_image(mh, path);
+        bool has_trap = false;
+        const uint8_t *lc = (const uint8_t *)(mh64 + 1);
+        for (uint32_t ci = 0; ci < mh64->ncmds; ci++) {
+            const struct load_command *cmd = (const struct load_command *)lc;
+            if (cmd->cmd == LC_SEGMENT_64) {
+                const struct segment_command_64 *seg = (const struct segment_command_64 *)lc;
+                if (strncmp(seg->segname, "__TEXT", 6) == 0) {
+                    const struct section_64 *sec = (const struct section_64 *)(seg + 1);
+                    for (uint32_t si = 0; si < seg->nsects; si++) {
+                        if (strncmp(sec[si].sectname, "__text", 6) == 0 && sec[si].size >= 8) {
+                            const uint8_t *tptr = (const uint8_t *)(uintptr_t)((intptr_t)sec[si].addr + slide);
+                            has_trap = core_svc_has_antitamper_trap(tptr, (size_t)sec[si].size);
+                            break;
+                        }
+                    }
+                    break;
+                }
+            }
+            if (cmd->cmdsize == 0) break;
+            lc += cmd->cmdsize;
+        }
+        if (has_trap) {
+            log_ringf("svc_patch_skip_trap %s", path ? path : "?");
+        } else {
+            (void)core_svc_patch_image(mh, path);
+        }
     }
 
     if (!is_oz_sdk && g_profile.hook_dsc_slots && g_dsc_svc_gadget_count > 0 &&

@@ -36,4 +36,22 @@ bool core_path_is_restricted(const char *raw_path);
 bool core_mount_record_filter(const char *mnt_on, const char *mnt_from,
                               const char *fstype, uint32_t *flags_io);
 
+/**
+ * Evaluate whether a raw path belongs to an injected tweak, CoreNext, or
+ * restricted jailbreak location that must be hidden from image/region queries.
+ */
+bool core_path_is_hidden_image(const char *path);
+
+/**
+ * Return true if `addr` (`addrlen` bytes) targets a loopback / unspecified
+ * dynamic instrumentation listener port (e.g. frida-server on 27042/27043).
+ */
+bool core_sockaddr_is_restricted_probe(const void *addr, uint32_t addrlen);
+
+/**
+ * In-place scrub of sensitive process flags, ppid, and hidden image/vnode paths
+ * inside a kernel `proc_info` response buffer for flavors 2, 3, 8, 9, and 13.
+ */
+void core_scrub_proc_info(int pid, int self_pid, int flavor, void *buf, int len);
+
 #endif

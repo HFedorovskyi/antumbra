@@ -70,18 +70,7 @@ static NSError *make_write_perm_err(NSString *path) {
 }
 
 bool core_objc_is_hidden_image_path(const char *path) {
-    if (!path) return false;
-    return core_path_is_restricted(path) ||
-           strstr(path, "CoreNext") != NULL ||
-           strstr(path, "TweakInject") != NULL ||
-           strstr(path, "ellekit") != NULL ||
-           strstr(path, "libinjector") != NULL ||
-           strstr(path, "systemhook") != NULL ||
-           strstr(path, "Substrate") != NULL ||
-           strstr(path, "libsandy") != NULL ||
-           strstr(path, "libroot") != NULL ||
-           strstr(path, "Shadow") != NULL ||
-           strstr(path, "Antumbra") != NULL;
+    return core_path_is_hidden_image(path);
 }
 
 bool core_objc_is_hidden_class(Class cls) {

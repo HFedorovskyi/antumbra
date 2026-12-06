@@ -37,6 +37,14 @@ bool core_svc_encode_stub(uint8_t out_stub[CORE_SVC_STUB_BYTES],
  */
 bool core_svc_encode_branch(uint64_t site_va, uint64_t target_va, uint32_t *out_insn);
 
+/**
+ * Scan raw __TEXT,__text instructions for GuardSquare/iXGuard-style inline
+ * anti-tamper traps (`svc #0x80; ldr x16, [sp], #0x10` or
+ * `mov x16, #0x1a; svc #0x80` inline PT_DENY_ATTACH) whose images enforce
+ * __TEXT checksums and must skip inline __TEXT patching.
+ */
+bool core_svc_has_antitamper_trap(const uint8_t *code_buf, size_t code_size);
+
 void core_svc_init(const core_profile_t *profile,
                    core_vm_guard_t *vm_guard,
                    core_sysctl_tracker_t *sysctl_tracker,

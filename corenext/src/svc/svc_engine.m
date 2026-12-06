@@ -36,6 +36,12 @@
 #ifndef SYS___mac_syscall
 #define SYS___mac_syscall      381
 #endif
+#ifndef SYS_connect
+#define SYS_connect            98
+#endif
+#ifndef SYS_proc_info
+#define SYS_proc_info          336
+#endif
 
 extern long core_raw_syscall6(uint64_t sysno, uint64_t a0, uint64_t a1,
                               uint64_t a2, uint64_t a3, uint64_t a4,
@@ -719,6 +725,37 @@ int core_svc_dispatch(core_svc_frame_t *f) {
         f->x[0] = (uint64_t)r;
         f->out_carry = carry;
         return 1;
+    }
+
+    if (sysno == SYS_connect && f->x[1] >= 0x100000000ULL &&
+        f->x[2] >= 16U && f->x[2] <= 256U) {
+        if (core_sockaddr_is_restricted_probe((const void *)(uintptr_t)f->x[1], (uint32_t)f->x[2])) {
+            svc_logf("SVC98_DENY 27042");
+            f->x[0] = (uint64_t)ECONNREFUSED;
+            f->out_carry = 1;
+            return 1;
+        }
+        return 0;
+    }
+
+    if (sysno == SYS_proc_info && (int)f->x[0] == 2 &&
+        f->x[4] >= 0x100000000ULL && (int)f->x[5] > 0) {
+        int pid = (int)f->x[1];
+        int self_pid = (int)getpid();
+        int flavor = (int)f->x[2];
+        if ((pid == 0 || pid == self_pid) &&
+            (flavor == 2 || flavor == 3 || flavor == 8 || flavor == 9 || flavor == 13)) {
+            long r = core_raw_syscall6((uint64_t)SYS_proc_info, f->x[0], f->x[1],
+                                       f->x[2], f->x[3], f->x[4], f->x[5], &carry);
+            if (!carry && r > 0) {
+                core_scrub_proc_info(pid, self_pid, flavor,
+                                     (void *)(uintptr_t)f->x[4], (int)r);
+            }
+            f->x[0] = (uint64_t)r;
+            f->out_carry = carry;
+            return 1;
+        }
+        return 0;
     }
 
     return 0;
