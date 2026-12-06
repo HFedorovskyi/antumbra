@@ -8,8 +8,8 @@
 <p align="center">
   <img alt="Platform" src="https://img.shields.io/badge/iOS-15.0%20--%2018.6.2-0A84FF?style=flat-square">
   <img alt="Jailbreak" src="https://img.shields.io/badge/Dopamine-3.x%20Rootless-5E5CE6?style=flat-square">
-  <img alt="Package" src="https://img.shields.io/badge/Package-me.fedorovskyi.antumbra%205.1.0-30D158?style=flat-square">
-  <img alt="Suite" src="https://img.shields.io/badge/Verified%20Suite-14%2F14%20%7C%2069%2F73%20Apps-FF9F0A?style=flat-square">
+  <img alt="Package" src="https://img.shields.io/badge/Package-me.fedorovskyi.antumbra%205.1.1-30D158?style=flat-square">
+  <img alt="Suite" src="https://img.shields.io/badge/Verified%20Suite-14%2F14%20%7C%2071%2F73%20Apps-FF9F0A?style=flat-square">
   <img alt="License" src="https://img.shields.io/badge/License-BSD--3--Clause%20%2B%20MIT-8E8E93?style=flat-square">
 </p>
 
@@ -62,18 +62,18 @@ flowchart LR
 
 * **Primary Hardened Benchmark (`14 / 14` passing — `alive=True`, active UI, zero crashes)**:
   `Wise`, `Binance`, `PayPal`, `Kaspi.kz`, `bcc.kz`, `S-ID-Check`, `ZEN.COM`, `monobank`, `Дія`, `TF Bank`, `bonify`, `Profee`, `Дурак` *(Dopamine `ProcessBlacklist`)*, `Revolut`.
-* **5.1.0 Full Installed App Sweep (`69 / 73` user apps running after settle — `94.5%`)**:
-  `66` running under active `CoreNext` (`tier=hardened`, including `arm64e` `Apple Support` when built with Xcode `BIND_AUTH`), `2` running under Dopamine `ProcessBlacklist` (`Дурак`, `Sparkasse`), `1` running unguarded (`Barcode Data Decoder`). Includes banking, 2FA, retail, crypto, transport, and social apps: `BA-mobil`, `Pokémon TCGP`, `Uber`, `McDonald's` (Global & DE), `Amazon`, `Klarna`, `Temu`, `Post & DHL`, `OLX.kz`, `Авито`, `Zoom`, `Authy`, `Google Authenticator`, `Signal`, `Outlook`, `Mein O₂`, `Rheinbahn`, `Free2move`, `Netto plus`, `Getcontact`, `Telegram`, `GitHub`, `Stepik`, `TradingView`, `hh работа`, `YouTube`, `ChatGPT`, `Claude`, `Gemini`, `Grok`, `Microsoft Excel/Word/OneDrive`, `Dropbox`, `MEGA`, `IKEA`, `Facebook`, `Threads`, `Apple Support`.
-* **Open Gaps (`4 / 73`)**:
-  * `S-pushTAN` (`Promon SHIELD` / `pushTanAppx`), `Deutsche Bank`, `Chase`: exit early and trigger Crash-Loop Guard fallback (`Hardened -> Standard`).
+* **5.1.1 Full Installed App Sweep (`71 / 73` user apps running after settle — `97.3%`)**:
+  `68` running under active `CoreNext` (`tier=hardened`, including `arm64e` `Apple Support`, `Chase`, and `Deutsche Bank`), `2` running under Dopamine `ProcessBlacklist` (`Дурак`, `Sparkasse`), `1` running unguarded (`Barcode Data Decoder`). Includes banking, 2FA, retail, crypto, transport, and social apps: `Chase`, `Deutsche Bank`, `BA-mobil`, `Pokémon TCGP`, `Uber`, `McDonald's` (Global & DE), `Amazon`, `Klarna`, `Temu`, `Post & DHL`, `OLX.kz`, `Авито`, `Zoom`, `Authy`, `Google Authenticator`, `Signal`, `Outlook`, `Mein O₂`, `Rheinbahn`, `Free2move`, `Netto plus`, `Getcontact`, `Telegram`, `GitHub`, `Stepik`, `TradingView`, `hh работа`, `YouTube`, `ChatGPT`, `Claude`, `Gemini`, `Grok`, `Microsoft Excel/Word/OneDrive`, `Dropbox`, `MEGA`, `IKEA`, `Facebook`, `Threads`, `Apple Support`.
+* **Open Gaps (`2 / 73`, both Promon SHIELD)**:
+  * `S-pushTAN` (`de.starfinanz.pushTanApp`, `Promon SHIELD` / `pushTanAppx`): exits early and triggers Crash-Loop Guard fallback (`Hardened -> Standard`).
   * `Clash of Clans` (`com.supercell.magic`, embeds `magicx.framework` / `Promon SHIELD` `libshield+app-attestation`): currently in Dopamine `ProcessBlacklist` and still exits (`SIGILL`) even with `CoreNext` / `systemhook` bypassed.
 
 ### Install (Rootless Dopamine)
 
-1. Download `me.fedorovskyi.antumbra_5.1.0_iphoneos-arm64.deb` from [Releases](https://github.com/HFedorovskyi/antumbra/releases).
+1. Download `me.fedorovskyi.antumbra_5.1.1_iphoneos-arm64.deb` from [Releases](https://github.com/HFedorovskyi/antumbra/releases).
 2. Install via **Sileo**, **Zebra**, **Filza**, or SSH:
    ```sh
-   dpkg -i me.fedorovskyi.antumbra_5.1.0_iphoneos-arm64.deb
+   dpkg -i me.fedorovskyi.antumbra_5.1.1_iphoneos-arm64.deb
    ```
 3. On install, `postinst`:
    * Backs up `/var/jb/basebin/systemhook.dylib` to `/var/jb/basebin/systemhook.dylib.orig` (if not already backed up).
@@ -159,18 +159,18 @@ flowchart LR
 
 * **Основной бенчмарк (`14 / 14` — `alive=True`, живой UI, без крашей)**:
   `Wise`, `Binance`, `PayPal`, `Kaspi.kz`, `bcc.kz`, `S-ID-Check`, `ZEN.COM`, `monobank`, `Дія`, `TF Bank`, `bonify`, `Profee`, `Дурак` *(под `ProcessBlacklist` Dopamine)*, `Revolut`.
-* **Полный свит 5.1.0 по установленным приложениям (`69 / 73` работают после старта — `94.5%`)**:
-  `66` работают под активным `CoreNext` (`tier=hardened`, включая `arm64e` `Apple Support` на официальной Xcode-сборке с `BIND_AUTH`), `2` под `ProcessBlacklist` Dopamine (`Дурак`, `Sparkasse`), `1` без guard (`Barcode Data Decoder`). Работают банки, 2FA, ритейл, крипто, транспорт и соцсети: `BA-mobil`, `Pokémon TCGP`, `Uber`, `McDonald's` (Global и DE), `Amazon`, `Klarna`, `Temu`, `Post & DHL`, `OLX.kz`, `Авито`, `Zoom`, `Authy`, `Google Authenticator`, `Signal`, `Outlook`, `Mein O₂`, `Rheinbahn`, `Free2move`, `Netto plus`, `Getcontact`, `Telegram`, `GitHub`, `Stepik`, `TradingView`, `hh работа`, `YouTube`, `ChatGPT`, `Claude`, `Gemini`, `Grok`, `Excel/Word/OneDrive`, `Dropbox`, `MEGA`, `IKEA`, `Facebook`, `Threads`, `Поддержка`.
-* **Открытые цели (`4 / 73`)**:
-  * `S-pushTAN` (`Promon SHIELD` / `pushTanAppx`), `Deutsche Bank`, `Chase`: выходят на старте и переводятся `Crash-Loop Guard` (`Hardened -> Standard`).
+* **Полный свит 5.1.1 по установленным приложениям (`71 / 73` работают после старта — `97.3%`)**:
+  `68` работают под активным `CoreNext` (`tier=hardened`, включая `arm64e` `Apple Support`, `Chase` и `Deutsche Bank`), `2` под `ProcessBlacklist` Dopamine (`Дурак`, `Sparkasse`), `1` без guard (`Barcode Data Decoder`). Работают банки, 2FA, ритейл, крипто, транспорт и соцсети: `Chase`, `Deutsche Bank`, `BA-mobil`, `Pokémon TCGP`, `Uber`, `McDonald's` (Global и DE), `Amazon`, `Klarna`, `Temu`, `Post & DHL`, `OLX.kz`, `Авито`, `Zoom`, `Authy`, `Google Authenticator`, `Signal`, `Outlook`, `Mein O₂`, `Rheinbahn`, `Free2move`, `Netto plus`, `Getcontact`, `Telegram`, `GitHub`, `Stepik`, `TradingView`, `hh работа`, `YouTube`, `ChatGPT`, `Claude`, `Gemini`, `Grok`, `Excel/Word/OneDrive`, `Dropbox`, `MEGA`, `IKEA`, `Facebook`, `Threads`, `Поддержка`.
+* **Открытые цели (`2 / 73`, обе — Promon SHIELD)**:
+  * `S-pushTAN` (`de.starfinanz.pushTanApp`, `Promon SHIELD` / `pushTanAppx`): выходит на старте и переводится `Crash-Loop Guard` (`Hardened -> Standard`).
   * `Clash of Clans` (`com.supercell.magic`, содержит `magicx.framework` / `Promon SHIELD` `libshield+app-attestation`): находится в `ProcessBlacklist` Dopamine и всё равно падает (`SIGILL`) даже без инжекта `CoreNext`.
 
 ### Установка (Rootless Dopamine)
 
-1. Скачай `me.fedorovskyi.antumbra_5.1.0_iphoneos-arm64.deb` со страницы [Releases](https://github.com/HFedorovskyi/antumbra/releases).
+1. Скачай `me.fedorovskyi.antumbra_5.1.1_iphoneos-arm64.deb` со страницы [Releases](https://github.com/HFedorovskyi/antumbra/releases).
 2. Установи через **Sileo**, **Zebra**, **Filza** или по SSH:
    ```sh
-   dpkg -i me.fedorovskyi.antumbra_5.1.0_iphoneos-arm64.deb
+   dpkg -i me.fedorovskyi.antumbra_5.1.1_iphoneos-arm64.deb
    ```
 3. Скрипт `postinst`:
    * Сохраняет резервную копию `/var/jb/basebin/systemhook.dylib` → `systemhook.dylib.orig` (если бэкапа ещё нет).

@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-VERSION=${1:-5.1.0}
+VERSION=${1:-5.1.1}
 CORENEXT_DYLIB=${CORENEXT_DYLIB:-$ROOT/corenext/build/CoreNext.dylib}
 SHIM_DYLIB=${SHIM_DYLIB:-$ROOT/systemhook-shim/build/antumbra-systemhook.dylib}
 PREFS_BUNDLE=${PREFS_BUNDLE:-$ROOT/prefs/build/AntumbraPrefs.bundle}
