@@ -9,7 +9,7 @@
   <img alt="Platform" src="https://img.shields.io/badge/iOS-15.0%20--%2018.6.2-0A84FF?style=flat-square">
   <img alt="Jailbreak" src="https://img.shields.io/badge/Dopamine-3.x%20Rootless-5E5CE6?style=flat-square">
   <img alt="Package" src="https://img.shields.io/badge/Package-me.fedorovskyi.antumbra%205.1.0-30D158?style=flat-square">
-  <img alt="Suite" src="https://img.shields.io/badge/Verified%20Suite-14%2F14%20%7C%2068%2F73%20Apps-FF9F0A?style=flat-square">
+  <img alt="Suite" src="https://img.shields.io/badge/Verified%20Suite-14%2F14%20%7C%2069%2F73%20Apps-FF9F0A?style=flat-square">
   <img alt="License" src="https://img.shields.io/badge/License-BSD--3--Clause%20%2B%20MIT-8E8E93?style=flat-square">
 </p>
 
@@ -62,11 +62,11 @@ flowchart LR
 
 * **Primary Hardened Benchmark (`14 / 14` passing — `alive=True`, active UI, zero crashes)**:
   `Wise`, `Binance`, `PayPal`, `Kaspi.kz`, `bcc.kz`, `S-ID-Check`, `ZEN.COM`, `monobank`, `Дія`, `TF Bank`, `bonify`, `Profee`, `Дурак` *(Dopamine `ProcessBlacklist`)*, `Revolut`.
-* **5.1.0 Full Installed App Sweep (`68 / 73` user apps running after settle — `93.2%`)**:
-  `65` running under active `CoreNext` (`tier=hardened`), `2` running under Dopamine `ProcessBlacklist` (`Дурак`, `Sparkasse`), `1` running unguarded (`Barcode Data Decoder`). Includes banking, 2FA, retail, crypto, transport, and social apps: `BA-mobil`, `Pokémon TCGP`, `Uber`, `McDonald's` (Global & DE), `Amazon`, `Klarna`, `Temu`, `Post & DHL`, `OLX.kz`, `Авито`, `Zoom`, `Authy`, `Google Authenticator`, `Signal`, `Outlook`, `Mein O₂`, `Rheinbahn`, `Free2move`, `Netto plus`, `Getcontact`, `Telegram`, `GitHub`, `Stepik`, `TradingView`, `hh работа`, `YouTube`, `ChatGPT`, `Claude`, `Gemini`, `Grok`, `Microsoft Excel/Word/OneDrive`, `Dropbox`, `MEGA`, `IKEA`, `Facebook`, `Threads`.
-* **Open Gaps (`5 / 73`)**:
-  * `S-pushTAN` (`Promon SHIELD` / `pushTanAppx`), `Deutsche Bank`, `Chase`, `Apple Support` (`com.apple.supportapp`): exit early and trigger Crash-Loop Guard fallback (`Hardened -> Standard`).
-  * `Clash of Clans` (`com.supercell.magic`): currently in Dopamine `ProcessBlacklist` and exits even with `CoreNext` / `systemhook` bypassed.
+* **5.1.0 Full Installed App Sweep (`69 / 73` user apps running after settle — `94.5%`)**:
+  `66` running under active `CoreNext` (`tier=hardened`, including `arm64e` `Apple Support` when built with Xcode `BIND_AUTH`), `2` running under Dopamine `ProcessBlacklist` (`Дурак`, `Sparkasse`), `1` running unguarded (`Barcode Data Decoder`). Includes banking, 2FA, retail, crypto, transport, and social apps: `BA-mobil`, `Pokémon TCGP`, `Uber`, `McDonald's` (Global & DE), `Amazon`, `Klarna`, `Temu`, `Post & DHL`, `OLX.kz`, `Авито`, `Zoom`, `Authy`, `Google Authenticator`, `Signal`, `Outlook`, `Mein O₂`, `Rheinbahn`, `Free2move`, `Netto plus`, `Getcontact`, `Telegram`, `GitHub`, `Stepik`, `TradingView`, `hh работа`, `YouTube`, `ChatGPT`, `Claude`, `Gemini`, `Grok`, `Microsoft Excel/Word/OneDrive`, `Dropbox`, `MEGA`, `IKEA`, `Facebook`, `Threads`, `Apple Support`.
+* **Open Gaps (`4 / 73`)**:
+  * `S-pushTAN` (`Promon SHIELD` / `pushTanAppx`), `Deutsche Bank`, `Chase`: exit early and trigger Crash-Loop Guard fallback (`Hardened -> Standard`).
+  * `Clash of Clans` (`com.supercell.magic`, embeds `magicx.framework` / `Promon SHIELD` `libshield+app-attestation`): currently in Dopamine `ProcessBlacklist` and still exits (`SIGILL`) even with `CoreNext` / `systemhook` bypassed.
 
 ### Install (Rootless Dopamine)
 
@@ -159,11 +159,11 @@ flowchart LR
 
 * **Основной бенчмарк (`14 / 14` — `alive=True`, живой UI, без крашей)**:
   `Wise`, `Binance`, `PayPal`, `Kaspi.kz`, `bcc.kz`, `S-ID-Check`, `ZEN.COM`, `monobank`, `Дія`, `TF Bank`, `bonify`, `Profee`, `Дурак` *(под `ProcessBlacklist` Dopamine)*, `Revolut`.
-* **Полный свит 5.1.0 по установленным приложениям (`68 / 73` работают после старта — `93.2%`)**:
-  `65` работают под активным `CoreNext` (`tier=hardened`), `2` под `ProcessBlacklist` Dopamine (`Дурак`, `Sparkasse`), `1` без guard (`Barcode Data Decoder`). Работают банки, 2FA, ритейл, крипто, транспорт и соцсети: `BA-mobil`, `Pokémon TCGP`, `Uber`, `McDonald's` (Global и DE), `Amazon`, `Klarna`, `Temu`, `Post & DHL`, `OLX.kz`, `Авито`, `Zoom`, `Authy`, `Google Authenticator`, `Signal`, `Outlook`, `Mein O₂`, `Rheinbahn`, `Free2move`, `Netto plus`, `Getcontact`, `Telegram`, `GitHub`, `Stepik`, `TradingView`, `hh работа`, `YouTube`, `ChatGPT`, `Claude`, `Gemini`, `Grok`, `Excel/Word/OneDrive`, `Dropbox`, `MEGA`, `IKEA`, `Facebook`, `Threads`.
-* **Открытые цели (`5 / 73`)**:
-  * `S-pushTAN` (`Promon SHIELD` / `pushTanAppx`), `Deutsche Bank`, `Chase`, `Поддержка` (`com.apple.supportapp`): выходят на старте и переводятся `Crash-Loop Guard` (`Hardened -> Standard`).
-  * `Clash of Clans` (`com.supercell.magic`): находится в `ProcessBlacklist` Dopamine и выходит даже без инжекта `CoreNext`.
+* **Полный свит 5.1.0 по установленным приложениям (`69 / 73` работают после старта — `94.5%`)**:
+  `66` работают под активным `CoreNext` (`tier=hardened`, включая `arm64e` `Apple Support` на официальной Xcode-сборке с `BIND_AUTH`), `2` под `ProcessBlacklist` Dopamine (`Дурак`, `Sparkasse`), `1` без guard (`Barcode Data Decoder`). Работают банки, 2FA, ритейл, крипто, транспорт и соцсети: `BA-mobil`, `Pokémon TCGP`, `Uber`, `McDonald's` (Global и DE), `Amazon`, `Klarna`, `Temu`, `Post & DHL`, `OLX.kz`, `Авито`, `Zoom`, `Authy`, `Google Authenticator`, `Signal`, `Outlook`, `Mein O₂`, `Rheinbahn`, `Free2move`, `Netto plus`, `Getcontact`, `Telegram`, `GitHub`, `Stepik`, `TradingView`, `hh работа`, `YouTube`, `ChatGPT`, `Claude`, `Gemini`, `Grok`, `Excel/Word/OneDrive`, `Dropbox`, `MEGA`, `IKEA`, `Facebook`, `Threads`, `Поддержка`.
+* **Открытые цели (`4 / 73`)**:
+  * `S-pushTAN` (`Promon SHIELD` / `pushTanAppx`), `Deutsche Bank`, `Chase`: выходят на старте и переводятся `Crash-Loop Guard` (`Hardened -> Standard`).
+  * `Clash of Clans` (`com.supercell.magic`, содержит `magicx.framework` / `Promon SHIELD` `libshield+app-attestation`): находится в `ProcessBlacklist` Dopamine и всё равно падает (`SIGILL`) даже без инжекта `CoreNext`.
 
 ### Установка (Rootless Dopamine)
 

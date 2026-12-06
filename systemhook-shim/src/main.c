@@ -14,6 +14,7 @@
 #include <util.h>
 #include <ptrauth.h>
 #include <os/lock.h>
+#include <pthread.h>
 #include "../../corenext/src/policy/crash_guard.h"
 #include <libjailbreak/jbclient_xpc.h>
 #include <libjailbreak/codesign.h>
@@ -525,20 +526,24 @@ bool process_requires_hookd(void)
 	return requiresHookd;
 }
 
+static const struct mach_header_64 *g_dyldMachHeader = NULL;
+static pthread_once_t g_dyldMachHeaderOnce = PTHREAD_ONCE_INIT;
+
+static void init_dyld_mach_header(void)
+{
+	task_dyld_info_data_t dyldInfo;
+	uint32_t count = TASK_DYLD_INFO_COUNT;
+	kern_return_t kr = task_info(mach_task_self_, TASK_DYLD_INFO, (task_info_t)&dyldInfo, &count);
+	if (kr == KERN_SUCCESS) {
+		struct dyld_all_image_infos *infos = (struct dyld_all_image_infos *)dyldInfo.all_image_info_addr;
+		g_dyldMachHeader = (const struct mach_header_64 *)infos->dyldImageLoadAddress;
+	}
+}
+
 const struct mach_header_64 *get_dyld_mach_header(void)
 {
-	static const struct mach_header_64 *dyldMachHeader = NULL;
-	static dispatch_once_t onceToken;
-	dispatch_once (&onceToken, ^{
-		task_dyld_info_data_t dyldInfo;
-		uint32_t count = TASK_DYLD_INFO_COUNT;
-		kern_return_t kr = task_info(mach_task_self_, TASK_DYLD_INFO, (task_info_t)&dyldInfo, &count);
-		if (kr == KERN_SUCCESS) {
-			struct dyld_all_image_infos *infos = (struct dyld_all_image_infos *)dyldInfo.all_image_info_addr;
-			dyldMachHeader = (const struct mach_header_64 *)infos->dyldImageLoadAddress;
-		}
-	});
-	return dyldMachHeader;
+	pthread_once(&g_dyldMachHeaderOnce, init_dyld_mach_header);
+	return g_dyldMachHeader;
 }
 
 int parse_dyldhook_jbinfo(char **jbRootPathOut, char **bootUUIDOut, char **sandboxExtensionsOut, bool *fullyDebuggedOut)
