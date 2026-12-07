@@ -1,8 +1,8 @@
-VERSION := 5.1.3
+VERSION := 5.1.4
 
-.PHONY: all test corenext shim prefs deb clean
+.PHONY: all test corenext shim prefs blacklist deb clean
 
-all: test corenext shim prefs
+all: test corenext shim prefs blacklist
 
 test:
 	$(MAKE) -C corenext test
@@ -16,11 +16,14 @@ shim:
 prefs:
 	$(MAKE) -C prefs
 
-deb: corenext shim prefs
+blacklist:
+	bash ./scripts/build.sh blacklist
+
+deb: corenext shim prefs blacklist
 	bash ./packaging/build_deb.sh $(VERSION)
 
 clean:
 	$(MAKE) -C corenext clean
 	$(MAKE) -C systemhook-shim clean
 	$(MAKE) -C prefs clean
-	rm -rf build dist
+	rm -rf packaging/build build dist

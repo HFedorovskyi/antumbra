@@ -33,8 +33,13 @@ if [ -f "$BASEBIN/systemhook.dylib" ] && [ ! -f "$BASEBIN/systemhook.dylib.orig"
 fi
 
 add_trustcache "$BASEBIN/CoreNext.dylib"
+add_trustcache "$BASEBIN/antumbra-blacklist"
 JBROOT_DIR=$(dirname "$BASEBIN")
 add_trustcache "$JBROOT_DIR/Library/PreferenceBundles/AntumbraPrefs.bundle/AntumbraPrefs"
+
+if [ -x "$BASEBIN/antumbra-blacklist" ]; then
+    "$BASEBIN/antumbra-blacklist" >/dev/null 2>&1 || true
+fi
 
 if [ -f "$BASEBIN/antumbra-systemhook.dylib" ]; then
     cp -p "$BASEBIN/antumbra-systemhook.dylib" "$BASEBIN/systemhook.dylib.new"

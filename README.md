@@ -8,7 +8,7 @@
 <p align="center">
   <img alt="Platform" src="https://img.shields.io/badge/iOS-15.0%20--%2018.6.2-0A84FF?style=flat-square">
   <img alt="Jailbreak" src="https://img.shields.io/badge/Dopamine-3.x%20Rootless-5E5CE6?style=flat-square">
-  <img alt="Package" src="https://img.shields.io/badge/Package-me.fedorovskyi.antumbra%205.1.3-30D158?style=flat-square">
+  <img alt="Package" src="https://img.shields.io/badge/Package-me.fedorovskyi.antumbra%205.1.4-30D158?style=flat-square">
   <img alt="Suite" src="https://img.shields.io/badge/Verified%20Suite-14%2F14%20%7C%20Promon%20SHIELD-FF9F0A?style=flat-square">
   <img alt="License" src="https://img.shields.io/badge/License-BSD--3--Clause%20%2B%20MIT-8E8E93?style=flat-square">
 </p>
@@ -60,6 +60,8 @@ flowchart LR
 
 ### Verified Coverage (iPhone 11, iOS 18.6.2, Dopamine 3.0.13)
 
+* **5.1.4 Automatic Dopamine `ProcessBlacklist` Sync (`Дурак`, `Sparkasse`)**:
+  Installs universal `antumbra-blacklist` (`/var/jb/basebin/antumbra-blacklist`) and runs it automatically in `postinst` to sync `com.rstgames.durak` (`Fool`) and `de.starfinanz.Finanzstatus` (`Sparkasse` / `BankingWhiteLabel`) into `/var/jb/basebin/config.plist` (`ProcessBlacklist`), preventing `launchdhook.dylib` from injecting `systemhook.dylib` into `ios_runtime.framework` / `BankingWhiteLabel` while preserving user entries and pruning stale app-UUID paths. Also excludes `!/Fool.app/` and `!/BankingWhiteLabel.app/` in default `antumbra_targets.default.txt`. Note: `Revolut` (post-`Dec 7` update with `ios_runtime.framework` + jailbreak path check) and `Chase` (`iXGuard` `826679`/`14946469`) remain out-of-scope for `CoreNext`-only injection without Dopamine `Hide Jailbreak`.
 * **Primary Hardened Benchmark (`14 / 14` passing — `alive=True`, active UI, zero crashes)**:
   `Wise`, `Binance`, `PayPal`, `Kaspi.kz`, `bcc.kz`, `S-ID-Check`, `ZEN.COM`, `monobank`, `Дія`, `TF Bank`, `bonify`, `Profee`, `Дурак` *(Dopamine `ProcessBlacklist`)*, `Revolut`.
 * **5.1.3 Hardened Regression Fix & Generalized `Promon SHIELD` (`S-pushTAN`, `Clash of Clans`, `PayPal`, `bcc.kz`)**:
@@ -73,15 +75,16 @@ flowchart LR
 
 ### Install (Rootless Dopamine)
 
-1. Download `me.fedorovskyi.antumbra_5.1.3_iphoneos-arm64.deb` from [Releases](https://github.com/HFedorovskyi/antumbra/releases).
+1. Download `me.fedorovskyi.antumbra_5.1.4_iphoneos-arm64.deb` from [Releases](https://github.com/HFedorovskyi/antumbra/releases).
 2. Install via **Sileo**, **Zebra**, **Filza**, or SSH:
    ```sh
-   dpkg -i me.fedorovskyi.antumbra_5.1.3_iphoneos-arm64.deb
+   dpkg -i me.fedorovskyi.antumbra_5.1.4_iphoneos-arm64.deb
    ```
 3. On install, `postinst`:
    * Backs up `/var/jb/basebin/systemhook.dylib` to `/var/jb/basebin/systemhook.dylib.orig` (if not already backed up).
-   * Installs universal `CoreNext.dylib`, `antumbra-systemhook.dylib` → `systemhook.dylib`, `AntumbraPrefs.bundle`, and registers CDHashes via `jbctl trustcache add`.
-   * Creates `/var/jb/basebin/corenext_targets.txt` (if absent) targeting all user apps under `/var/containers/Bundle/Application/` while excluding `!/PlugIns/`. Settings writes user overrides to `JBRoot/var/mobile/Library/Preferences/me.fedorovskyi.antumbra.targets.txt`.
+   * Installs universal `CoreNext.dylib`, `antumbra-systemhook.dylib` → `systemhook.dylib`, `antumbra-blacklist`, `AntumbraPrefs.bundle`, and registers CDHashes via `jbctl trustcache add`.
+   * Runs `/var/jb/basebin/antumbra-blacklist` to sync `ProcessBlacklist` in `/var/jb/basebin/config.plist` for `Дурак` (`com.rstgames.durak`) and `Sparkasse` (`de.starfinanz.Finanzstatus`).
+   * Creates `/var/jb/basebin/corenext_targets.txt` (if absent) targeting all user apps under `/var/containers/Bundle/Application/` while excluding `!/PlugIns/`, `!/Fool.app/`, and `!/BankingWhiteLabel.app/`. Settings writes user overrides to `JBRoot/var/mobile/Library/Preferences/me.fedorovskyi.antumbra.targets.txt`.
 4. On removal (`dpkg -r me.fedorovskyi.antumbra`), `prerm` automatically restores `systemhook.dylib.orig` → `systemhook.dylib`.
 
 > [!NOTE]
@@ -160,6 +163,8 @@ flowchart LR
 
 ### Проверенное покрытие (iPhone 11, iOS 18.6.2, Dopamine 3.0.13)
 
+* **Обновление 5.1.4 — автосинхронизация Dopamine `ProcessBlacklist` (`Дурак`, `Sparkasse`)**:
+  В пакет добавлена universal-утилита `antumbra-blacklist` (`/var/jb/basebin/antumbra-blacklist`), которая автоматически запускается в `postinst` и добавляет пути `com.rstgames.durak` (`Fool`) и `de.starfinanz.Finanzstatus` (`Sparkasse` / `BankingWhiteLabel`) в `/var/jb/basebin/config.plist` (`ProcessBlacklist`), предотвращая инъекцию `systemhook.dylib` со стороны `launchdhook.dylib` без удаления пользовательских записей и с очисткой устаревших UUID. Также в `antumbra_targets.default.txt` добавлены исключения `!/Fool.app/` и `!/BankingWhiteLabel.app/`. Примечание: актуальный `Revolut` (сборка от 7 декабря с `ios_runtime.framework` и проверкой путей джейлбрейка) и `Chase` (`iXGuard` `826679`/`14946469`) на одной только инъекции `CoreNext` без `Hide Jailbreak` в Dopamine пока не проходят.
 * **Основной бенчмарк (`14 / 14` — `alive=True`, живой UI, без крашей)**:
   `Wise`, `Binance`, `PayPal`, `Kaspi.kz`, `bcc.kz`, `S-ID-Check`, `ZEN.COM`, `monobank`, `Дія`, `TF Bank`, `bonify`, `Profee`, `Дурак` *(под `ProcessBlacklist` Dopamine)*, `Revolut`.
 * **Обновление 5.1.3 — исправление регрессий `5.1.2` и обобщённый `Promon SHIELD` (`S-pushTAN`, `Clash of Clans`, `PayPal`, `bcc.kz`)**:
@@ -173,14 +178,15 @@ flowchart LR
 
 ### Установка (Rootless Dopamine)
 
-1. Скачай `me.fedorovskyi.antumbra_5.1.3_iphoneos-arm64.deb` со страницы [Releases](https://github.com/HFedorovskyi/antumbra/releases).
+1. Скачай `me.fedorovskyi.antumbra_5.1.4_iphoneos-arm64.deb` со страницы [Releases](https://github.com/HFedorovskyi/antumbra/releases).
 2. Установи через **Sileo**, **Zebra**, **Filza** или по SSH:
    ```sh
-   dpkg -i me.fedorovskyi.antumbra_5.1.3_iphoneos-arm64.deb
+   dpkg -i me.fedorovskyi.antumbra_5.1.4_iphoneos-arm64.deb
    ```
 3. Скрипт `postinst`:
    * Сохраняет резервную копию `/var/jb/basebin/systemhook.dylib` → `systemhook.dylib.orig` (если бэкапа ещё нет).
-   * Устанавливает universal `CoreNext.dylib`, `antumbra-systemhook.dylib` → `systemhook.dylib`, `AntumbraPrefs.bundle` и регистрирует CDHash в `jbctl trustcache add`.
+   * Устанавливает universal `CoreNext.dylib`, `antumbra-systemhook.dylib` → `systemhook.dylib`, `antumbra-blacklist`, `AntumbraPrefs.bundle` и регистрирует CDHash в `jbctl trustcache add`.
+   * Запускает `/var/jb/basebin/antumbra-blacklist` для синхронизации `ProcessBlacklist` в `/var/jb/basebin/config.plist` (`Дурак` и `Sparkasse`).
    * Создаёт `/var/jb/basebin/corenext_targets.txt` (если файла нет) со включением всех пользовательских приложений `/var/containers/Bundle/Application/` и исключением `!/PlugIns/`. Настройки пользователя сохраняются отдельно в `JBRoot/var/mobile/Library/Preferences/me.fedorovskyi.antumbra.targets.txt`.
 4. При удалении пакета (`dpkg -r me.fedorovskyi.antumbra`) скрипт `prerm` автоматически восстанавливает оригинальный `systemhook.dylib.orig`.
 

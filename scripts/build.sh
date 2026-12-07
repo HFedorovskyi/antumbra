@@ -120,17 +120,33 @@ build_prefs() {
     ls -lh prefs/build/AntumbraPrefs.bundle/AntumbraPrefs
 }
 
+build_blacklist() {
+    mkdir -p packaging/build
+    "$IOS_CLANG" \
+        -arch arm64 -arch arm64e \
+        -miphoneos-version-min=15.0 \
+        -isysroot "$IOS_SDK" \
+        -O2 -Wall -Wextra -Werror -fobjc-arc \
+        -framework Foundation \
+        -o packaging/build/antumbra-blacklist \
+        packaging/antumbra_blacklist.m
+    "$IOS_LDID" -S packaging/build/antumbra-blacklist
+    ls -lh packaging/build/antumbra-blacklist
+}
+
 case "${1:-deb}" in
     test) run_test ;;
     corenext) build_corenext ;;
     shim) build_shim ;;
     prefs) build_prefs ;;
+    blacklist) build_blacklist ;;
     deb)
         run_test
         build_corenext
         build_shim
         build_prefs
-        bash "$ROOT/packaging/build_deb.sh" "${2:-5.1.3}"
+        build_blacklist
+        bash "$ROOT/packaging/build_deb.sh" "${2:-5.1.4}"
         ;;
-    *) echo "usage: $0 [test|corenext|shim|prefs|deb [version]]" >&2; exit 2 ;;
+    *) echo "usage: $0 [test|corenext|shim|prefs|blacklist|deb [version]]" >&2; exit 2 ;;
 esac

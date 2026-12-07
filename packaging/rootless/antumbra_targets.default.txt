@@ -6,3 +6,5 @@
 #   !path / @off:path -> Exclude from CoreNext (stock TweakLoader policy applies)
 /var/containers/Bundle/Application/
 !/PlugIns/
+!/Fool.app/
+!/BankingWhiteLabel.app/
