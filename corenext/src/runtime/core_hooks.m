@@ -647,7 +647,7 @@ static bool should_skip_vm_recurse(uintptr_t rstart, vm_region_recurse_info_t in
     int prot = (info && infoCnt && *infoCnt >= 4) ? (int)((vm_region_submap_info_64_t)info)->protection : -1;
     bool restr = vm_addr_is_restricted(rstart);
     bool opaq = !restr && vm_region_is_opaque_rx(rstart, prot);
-    if (!restr && !opaq && g_prof.adapter_promon &&
+    if (!restr && !opaq && core_svc_has_promon_target() &&
         prot > 0 && (prot & VM_PROT_READ) && (prot & VM_PROT_EXECUTE)) {
         struct mach_header_64 mh;
         memcpy(&mh, (const void *)rstart, sizeof(mh));
@@ -1826,7 +1826,7 @@ static void *hook_dlsym(void *handle, const char *symbol) {
             core_next_flush_diag_now();
         }
     }
-    if (g_ps && !g_prof.adapter_promon) {
+    if (g_ps && !core_svc_has_promon_target()) {
         const core_stealth_sym_t *st = core_pointer_stealth_lookup_name(g_ps, symbol);
         if (st) return (void *)st->hook_addr;
     }
@@ -2173,7 +2173,7 @@ size_t core_hooks_rebind_data_stubs(void) {
     size_t total = 0;
     for (size_t i = 0; i < cnt; i++) {
         const void *mh = g_data_stub_mhs[i];
-        if (mh) {
+        if (mh && core_svc_is_promon_image(mh)) {
             total += core_rebind_data_stubs_by_addr(mh, lookup_addr_rebind, store_data_slot, on_data_stub_match, NULL);
         }
     }
@@ -2201,7 +2201,7 @@ size_t core_hooks_bind_image(const void *mh, const char *path) {
     uint32_t bound = core_rebind_image(mh, lookup_rebind, store_got_slot, NULL);
     uint32_t got_bound = 0;
     bool is_promon_img = core_svc_is_promon_image(mh);
-    if ((!g_prof.adapter_promon || !is_promon_img) && bound == 0) {
+    if (!is_promon_img && bound == 0) {
         got_bound = core_rebind_got_by_addr(mh, lookup_addr_rebind, store_got_slot, NULL);
     }
     uint32_t total = bound + got_bound;
@@ -2217,7 +2217,7 @@ __attribute__((visibility("default")))
 void *core_next_dlsym_stealth(const char *symbol, const void *caller) {
     if (!symbol || !g_ps || !g_prof.dlsym_stealth) return NULL;
     if (caller && !is_caller_external((uintptr_t)caller)) return NULL;
-    if (g_prof.adapter_promon) return NULL;
+    if (core_svc_has_promon_target()) return NULL;
     const core_stealth_sym_t *st = core_pointer_stealth_lookup_name(g_ps, symbol);
     return st ? (void *)st->hook_addr : NULL;
 }

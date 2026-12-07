@@ -78,6 +78,7 @@ void core_svc_arm_oz_hwforge(const void *mh, const char *path);
 void core_svc_arm_licel_hw(const void *mh, const char *path);
 void core_svc_arm_promon_hw(const void *mh, const char *path);
 bool core_svc_is_promon_image(const void *mh);
+bool core_svc_has_promon_target(void);
 bool core_svc_hw_active(void);
 
 #endif

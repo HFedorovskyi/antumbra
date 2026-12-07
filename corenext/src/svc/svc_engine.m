@@ -613,28 +613,9 @@ int core_svc_dispatch(core_svc_frame_t *f) {
         }
     }
 
-    /* Fast in-handler passthrough for synchronous non-blocking kernel MIG RPCs via mach_msg2_trap (-47),
-     * avoiding HW-BP step/rearm latency on Promon integrity/region/thread queries. */
-    if (sysno == -47 && f->x[0] >= 0x100000000ULL) {
-        int32_t mid = (int32_t)(f->x[4] >> 32);
-        if (mid == 4808 || mid == 4801 || mid == 4806 || mid == 3402 || mid == 3404) {
-            if (mid == 4808) {
-                static _Atomic int s_ds_sync = 0;
-                if (atomic_fetch_add(&s_ds_sync, 1) < 4) {
-                    (void)core_hooks_rebind_data_stubs();
-                }
-            }
-            uint64_t a[8];
-            for (int i = 0; i < 8; i++) a[i] = f->x[i];
-            long mr = core_raw_syscall8((uint64_t)(int64_t)-47, a, &carry);
-            f->x[0] = (uint64_t)mr;
-            f->out_carry = carry;
-            return 1;
-        }
-    }
-
-    /* Scrub CoreNext's exception port from task_get_exception_ports (3414) replies */
-    if (sysno == -47 && f->x[0] >= 0x100000000ULL && (f->x[1] & MACH_RCV_MSG)) {
+    /* Scrub CoreNext's exception port from task_get_exception_ports (3414) replies when HW-BP is active */
+    if (sysno == -47 && f->x[0] >= 0x100000000ULL && (f->x[1] & MACH_RCV_MSG) &&
+        atomic_load_explicit(&g_oz_exc_port, memory_order_acquire) != MACH_PORT_NULL) {
         int32_t mid = (int32_t)(f->x[4] >> 32);
         if (mid == 3414) {
             uint32_t *mw = (uint32_t *)(uintptr_t)f->x[0];
@@ -1201,21 +1182,37 @@ static kern_return_t oz_handle_exc(exception_type_t type, mach_port_t thread,
                 int handled = core_svc_dispatch(&frame);
                 if (handled) {
                     st->__x[0] = frame.x[0];
-                    st->__cpsr = (st->__cpsr & ~(1U << 29)) | ((uint32_t)(frame.out_carry & 1U) << 29);
+                    if (frame.sysno >= 0) {
+                        st->__cpsr = (st->__cpsr & ~(1U << 29)) | ((uint32_t)(frame.out_carry & 1U) << 29);
+                    }
                     oz_set_pc(st, pc + 4);
                     return KERN_SUCCESS;
                 }
                 /* Fast in-handler passthrough for non-blocking `svc #0x80; ret` traps:
-                 * avoids disarm/step/rearm overhead on high-volume BSD calls and task-scoped VM traps. */
+                 * avoids disarm/step/rearm overhead on high-volume BSD calls, VM traps, and kernel MIG RPCs. */
                 if (*(const uint32_t *)(pc + 4) == CORE_ARM64_RET) {
                     int sn = (int)frame.sysno;
-                    if (sn == 153 || sn == 199 || sn == 6 || sn == 5 || sn == 398 ||
-                        sn == 33 || sn == 58 || sn == 202 || sn == 336 ||
-                        sn == 338 || sn == 339 || sn == 340 || sn == 344 ||
-                        sn == 345 || sn == 346 || sn == 347 ||
-                        sn == 20 || sn == 39 || sn == 24 || sn == 47 || sn == 116 ||
-                        sn == 197 || sn == 73 || sn == 74 || sn == 294 ||
-                        sn == -10 || sn == -12 || sn == -14 || sn == -15) {
+                    bool fast_bsd = (sn == 153 || sn == 199 || sn == 6 || sn == 5 || sn == 398 ||
+                                     sn == 33 || sn == 58 || sn == 202 || sn == 336 ||
+                                     sn == 338 || sn == 339 || sn == 340 || sn == 344 ||
+                                     sn == 345 || sn == 346 || sn == 347 ||
+                                     sn == 20 || sn == 39 || sn == 24 || sn == 47 || sn == 116 ||
+                                     sn == 197 || sn == 73 || sn == 74 || sn == 294 ||
+                                     sn == -10 || sn == -12 || sn == -14 || sn == -15);
+                    bool fast_mig = false;
+                    if (sn == -47 && st->__x[0] >= 0x100000000ULL) {
+                        int32_t mid = (int32_t)(st->__x[4] >> 32);
+                        if (mid == 4808 || mid == 4801 || mid == 4806 || mid == 3402 || mid == 3404) {
+                            if (mid == 4808 && atomic_load_explicit(&g_promon_mh, memory_order_acquire) != 0) {
+                                static _Atomic int s_ds_sync = 0;
+                                if (atomic_fetch_add(&s_ds_sync, 1) < 4) {
+                                    (void)core_hooks_rebind_data_stubs();
+                                }
+                            }
+                            fast_mig = true;
+                        }
+                    }
+                    if (fast_bsd || fast_mig) {
                         uint64_t args[8];
                         for (int j = 0; j < 8; j++) args[j] = st->__x[j];
                         uint32_t carry = 0;
@@ -1329,13 +1326,17 @@ static void *oz_exc_recv_thread(void *arg) {
         rep.Head.msgh_remote_port = req.Head.msgh_remote_port;
         rep.Head.msgh_local_port = MACH_PORT_NULL;
         rep.Head.msgh_id = req.Head.msgh_id + 100;
-        rep.Head.msgh_size = (mach_msg_size_t)(
-            offsetof(__Reply__exception_raise_state_identity_t, new_state) +
-            (size_t)new_cnt * sizeof(natural_t));
         rep.NDR = NDR_record;
         rep.RetCode = kr;
-        rep.flavor = req.flavor;
-        rep.new_stateCnt = new_cnt;
+        if (kr == KERN_SUCCESS) {
+            rep.Head.msgh_size = (mach_msg_size_t)(
+                offsetof(__Reply__exception_raise_state_identity_t, new_state) +
+                (size_t)new_cnt * sizeof(natural_t));
+            rep.flavor = req.flavor;
+            rep.new_stateCnt = new_cnt;
+        } else {
+            rep.Head.msgh_size = (mach_msg_size_t)sizeof(mig_reply_error_t);
+        }
 
         (void)mach_msg(&rep.Head, MACH_SEND_MSG, rep.Head.msgh_size, 0,
                        MACH_PORT_NULL, MACH_MSG_TIMEOUT_NONE, MACH_PORT_NULL);
@@ -1446,8 +1447,7 @@ static kern_return_t hw_ensure_started(void) {
     }
     atomic_store_explicit(&g_oz_exc_port, port, memory_order_release);
     g_prev_introspection_hook = pthread_introspection_hook_install(hw_pthread_introspection_cb);
-    kr = task_set_exception_ports(mach_task_self(),
-                                  EXC_MASK_BREAKPOINT | EXC_MASK_BAD_ACCESS | EXC_MASK_BAD_INSTRUCTION | EXC_MASK_ARITHMETIC,
+    kr = task_set_exception_ports(mach_task_self(), EXC_MASK_BREAKPOINT,
                                   port, EXCEPTION_STATE_IDENTITY, ARM_THREAD_STATE64);
 
     dispatch_queue_t q = dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0);
@@ -1602,15 +1602,14 @@ void core_svc_arm_promon_hw(const void *mh, const char *path) {
             if (strncmp(seg->segname, "__TEXT", 6) == 0) {
                 const struct section_64 *sec = (const struct section_64 *)(seg + 1);
                 for (uint32_t si = 0; si < seg->nsects; si++) {
-                    if (strncmp(sec[si].sectname, "__const", 7) == 0 && sec[si].size >= 12 && found_site == 0) {
+                    if (strncmp(sec[si].sectname, "__const", 7) == 0 && sec[si].size >= 8 && found_site == 0) {
                         const uint8_t *p = (const uint8_t *)(uintptr_t)((intptr_t)sec[si].addr + (intptr_t)img.slide);
                         size_t sz = (size_t)sec[si].size;
-                        for (size_t off = 0; off + 12 <= sz; off += 4) {
-                            uint32_t w0 = 0, w1 = 0, w2 = 0;
+                        for (size_t off = 0; off + 8 <= sz; off += 4) {
+                            uint32_t w0 = 0, w1 = 0;
                             memcpy(&w0, p + off, 4);
                             memcpy(&w1, p + off + 4, 4);
-                            memcpy(&w2, p + off + 8, 4);
-                            if (w0 == CORE_ARM64_SVC_80 && w1 == CORE_ARM64_RET && w2 == 0xd4200020U) {
+                            if (w0 == CORE_ARM64_SVC_80 && w1 == CORE_ARM64_RET) {
                                 found_site = (uintptr_t)(p + off);
                                 break;
                             }
@@ -1644,18 +1643,14 @@ void core_svc_arm_promon_hw(const void *mh, const char *path) {
         if (cmd->cmdsize == 0) break;
         lc += cmd->cmdsize;
     }
-    if (found_site != 0) {
-        if (found_slot != 0) {
-            atomic_store_explicit(&g_promon_slot, found_slot, memory_order_release);
-            atomic_store_explicit(&g_promon_watch_slot, found_slot, memory_order_release);
-        }
+    if (found_site != 0 && found_slot != 0) {
+        atomic_store_explicit(&g_promon_slot, found_slot, memory_order_release);
+        atomic_store_explicit(&g_promon_watch_slot, found_slot, memory_order_release);
         atomic_store_explicit(&g_promon_mh, (uintptr_t)mh, memory_order_release);
         hw_add_site(found_site, CORE_HW_KIND_SVC);
-        if (found_slot != 0) {
-            uintptr_t cur = (uintptr_t)core_strip_u64(*(const uint64_t *)found_slot);
-            if (cur != 0 && insn_is_svc_ret(cur)) {
-                hw_add_site(cur, CORE_HW_KIND_SVC);
-            }
+        uintptr_t cur = (uintptr_t)core_strip_u64(*(const uint64_t *)found_slot);
+        if (cur != 0 && insn_is_svc_ret(cur)) {
+            hw_add_site(cur, CORE_HW_KIND_SVC);
         }
         kern_return_t kr = hw_ensure_started();
         hw_arm_all_threads(true);
@@ -1667,6 +1662,10 @@ void core_svc_arm_promon_hw(const void *mh, const char *path) {
 bool core_svc_is_promon_image(const void *mh) {
     if (!mh) return false;
     return (uintptr_t)mh == atomic_load_explicit(&g_promon_mh, memory_order_acquire);
+}
+
+bool core_svc_has_promon_target(void) {
+    return atomic_load_explicit(&g_promon_mh, memory_order_acquire) != 0;
 }
 
 bool core_svc_hw_active(void) {

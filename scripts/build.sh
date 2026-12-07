@@ -130,7 +130,7 @@ case "${1:-deb}" in
         build_corenext
         build_shim
         build_prefs
-        bash "$ROOT/packaging/build_deb.sh" "${2:-5.1.2}"
+        bash "$ROOT/packaging/build_deb.sh" "${2:-5.1.3}"
         ;;
     *) echo "usage: $0 [test|corenext|shim|prefs|deb [version]]" >&2; exit 2 ;;
 esac

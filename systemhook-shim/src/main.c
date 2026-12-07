@@ -574,6 +574,47 @@ int parse_dyldhook_jbinfo(char **jbRootPathOut, char **bootUUIDOut, char **sandb
 	return 0;
 }
 
+static bool has_promon_shield_image(void)
+{
+	uint32_t cnt = _dyld_image_count();
+	for (uint32_t i = 0; i < cnt; i++) {
+		const struct mach_header_64 *mh = (const struct mach_header_64 *)_dyld_get_image_header(i);
+		if (!mh || mh->magic != MH_MAGIC_64 || (mh->flags & 0x80000000U)) continue;
+		const char *name = _dyld_get_image_name(i);
+		if (!name || (!strstr(name, ".app/") && !strstr(name, ".framework/"))) continue;
+		unsigned long sz = 0;
+		const uint8_t *p = getsectiondata(mh, "__TEXT", "__const", &sz);
+		if (!p || sz < 8) continue;
+		bool has_site = false;
+		for (unsigned long off = 0; off + 8 <= sz; off += 4) {
+			uint32_t w0 = 0, w1 = 0;
+			memcpy(&w0, p + off, 4);
+			memcpy(&w1, p + off + 4, 4);
+			if (w0 == 0xd4001001U && w1 == 0xd65f03c0U) {
+				has_site = true;
+				break;
+			}
+		}
+		if (!has_site) continue;
+		unsigned long tsz = 0;
+		const uint8_t *tp = getsectiondata(mh, "__TEXT", "__text", &tsz);
+		if (!tp || tsz < 16) continue;
+		for (unsigned long off = 0; off + 16 <= tsz; off += 4) {
+			uint32_t w0 = 0, w1 = 0, w2 = 0, w3 = 0;
+			memcpy(&w0, tp + off, 4);
+			memcpy(&w1, tp + off + 4, 4);
+			memcpy(&w2, tp + off + 8, 4);
+			memcpy(&w3, tp + off + 12, 4);
+			if (w3 == 0xd63f0220U && w2 == 0xf9400231U &&
+			    (w0 & 0x9f00001fU) == 0x90000011U &&
+			    (w1 & 0xffc003ffU) == 0x91000231U) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
 __attribute__((constructor)) static void initializer(void)
 {
 	// Under normal circumstances, dyldhook will have already handled the check-in, so get the check-in information from the __jbinfo section
@@ -606,7 +647,7 @@ __attribute__((constructor)) static void initializer(void)
 	memset(&cn_dec, 0, sizeof(cn_dec));
 	memset(&cn_state, 0, sizeof(cn_state));
 	bool cn_use = cn_have_exec ? eval_corenext_guard(&cn_dec, &cn_state) : false;
-	bool cn_skip_text_hooks = (cn_use && cn_dec.tier >= CORE_GUARD_TIER_HARDENED);
+	bool cn_skip_text_hooks = (cn_use && cn_dec.tier >= CORE_GUARD_TIER_HARDENED && has_promon_shield_image());
 
 	// On iOS 26+, hooks have to be applied through hookd
 	if (__builtin_available(iOS 19.0, *)) {
