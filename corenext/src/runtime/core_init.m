@@ -1,5 +1,6 @@
 #import <Foundation/Foundation.h>
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
 #include <mach/mach.h>
@@ -119,15 +120,16 @@ static void inspect_loaded_image(const struct mach_header *mh, intptr_t slide) {
 
     bool is_oz_sdk = (path && strstr(path, "OZLivenessSDK") != NULL);
 
+    if (g_profile.hook_hw_bp) {
+        core_svc_arm_oz_hwforge(mh, path);
+        core_svc_arm_licel_hw(mh, path);
+        core_svc_arm_promon_hw(mh, path);
+    }
+
     if (!is_oz_sdk && access("/tmp/cn_skip_rebind", F_OK) != 0 &&
         !(path && (strstr(path, "/HceSdk.framework/HceSdk") != NULL ||
                    strstr(path, "/Dynatrace.framework/Dynatrace") != NULL))) {
         core_hooks_bind_image(mh, path);
-    }
-
-    if (g_profile.hook_hw_bp) {
-        core_svc_arm_oz_hwforge(mh, path);
-        core_svc_arm_licel_hw(mh, path);
     }
 
     bool skip_svc = g_process_svc_guard || core_purelive_should_skip_svc(mh, path) ||
@@ -188,35 +190,37 @@ size_t core_next_copy_diag(char out_lines[][CORE_DIAG_LINE_MAX], size_t max_out)
 
 void core_next_flush_diag_now(void) {
     if (access("/tmp/corenext_diag.enable", F_OK) != 0) return;
+    static pthread_mutex_t s_flush_lock = PTHREAD_MUTEX_INITIALIZER;
     const char *home = getenv("HOME");
     if (!home) return;
+    pthread_mutex_lock(&s_flush_lock);
     char out_path[512];
+    char tmp_path[528];
     snprintf(out_path, sizeof(out_path), "%s/Library/Caches/corenext_diag.log", home);
-    FILE *f = fopen(out_path, "w");
-    if (!f) return;
+    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", out_path);
+    int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) {
+        pthread_mutex_unlock(&s_flush_lock);
+        return;
+    }
 
-    char lines[CORE_DIAG_RING_CAP][CORE_DIAG_LINE_MAX];
+    char (*lines)[CORE_DIAG_LINE_MAX] = (char (*)[CORE_DIAG_LINE_MAX])calloc(CORE_DIAG_RING_CAP, CORE_DIAG_LINE_MAX);
+    if (!lines) {
+        close(fd);
+        unlink(tmp_path);
+        pthread_mutex_unlock(&s_flush_lock);
+        return;
+    }
     size_t n = core_diag_ring_snapshot(&g_diag_ring, lines, CORE_DIAG_RING_CAP);
     for (size_t i = 0; i < n; i++) {
-        fprintf(f, "%s\n", lines[i]);
+        size_t len = strlen(lines[i]);
+        if (len > 0) (void)write(fd, lines[i], len);
+        (void)write(fd, "\n", 1);
     }
-    fclose(f);
-}
-
-static void *diag_flush_thread(void *arg) {
-    (void)arg;
-    struct timespec ts0 = { .tv_sec = 0, .tv_nsec = 150000000L };
-    nanosleep(&ts0, NULL);
-    core_objc_try_late_hooks(NULL);
-    core_next_flush_diag_now();
-    const int delays[] = {1, 2, 3, 4};
-    for (size_t i = 0; i < sizeof(delays) / sizeof(delays[0]); i++) {
-        struct timespec ts = { .tv_sec = delays[i], .tv_nsec = 0 };
-        nanosleep(&ts, NULL);
-        core_objc_try_late_hooks(NULL);
-        core_next_flush_diag_now();
-    }
-    return NULL;
+    free(lines);
+    close(fd);
+    (void)rename(tmp_path, out_path);
+    pthread_mutex_unlock(&s_flush_lock);
 }
 
 static core_guard_tier_t select_initial_tier(int64_t *out_guard_start) {
@@ -330,9 +334,17 @@ static void core_next_ctor(void) {
 
     if (access("/tmp/corenext_diag.enable", F_OK) == 0) {
         core_next_flush_diag_now();
-        pthread_t th;
-        if (pthread_create(&th, NULL, diag_flush_thread, NULL) == 0) {
-            pthread_detach(th);
+        static const int delays[] = {0, 1, 2, 3, 4};
+        dispatch_queue_t dq = dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
+        if (dq) {
+            int64_t cum_ns = 150000000LL;
+            for (size_t i = 0; i < sizeof(delays) / sizeof(delays[0]); i++) {
+                cum_ns += (int64_t)delays[i] * NSEC_PER_SEC;
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, cum_ns), dq, ^{
+                    core_objc_try_late_hooks(NULL);
+                    core_next_flush_diag_now();
+                });
+            }
         }
     }
 }

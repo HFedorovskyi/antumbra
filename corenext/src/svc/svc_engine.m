@@ -1,5 +1,6 @@
 #import "svc_engine.h"
 
+#include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <libkern/OSCacheControl.h>
@@ -8,6 +9,7 @@
 #include <mach/exc.h>
 #include <mach/mach.h>
 #include <pthread.h>
+#include <pthread/introspection.h>
 #include <stdatomic.h>
 #if __has_feature(ptrauth_calls)
 #include <ptrauth.h>
@@ -15,6 +17,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/syscall.h>
 #include <sys/sysctl.h>
@@ -23,6 +26,7 @@
 #include "../hook/macho_rebind.h"
 #include "../hook/slot_redirector.h"
 #include "../policy/path_norm.h"
+#include "../runtime/core_hooks.h"
 
 #define CORE_CS_VALID          0x00000001U
 #define CORE_CS_DEBUGGED       0x10000000U
@@ -46,6 +50,8 @@
 extern long core_raw_syscall6(uint64_t sysno, uint64_t a0, uint64_t a1,
                               uint64_t a2, uint64_t a3, uint64_t a4,
                               uint64_t a5, uint32_t *out_carry);
+extern long core_raw_syscall8(uint64_t sysno, const uint64_t args[8],
+                              uint32_t *out_carry);
 extern void core_svc_trampoline_dsc(void);
 extern void core_svc_trampoline_stub_entry(void);
 
@@ -75,10 +81,39 @@ static core_sysctl_tracker_t *g_svc_sct = NULL;
 static core_diag_ring_t *g_svc_diag = NULL;
 static uintptr_t g_svc_self_start = 0;
 static uintptr_t g_svc_self_end = 0;
+static bool g_trace_svc = false;
 static pthread_mutex_t g_svc_patch_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_svc_ctl_lock = PTHREAD_MUTEX_INITIALIZER;
 
-static void svc_logf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+#define CORE_SVC_STACK_SLOTS 16U
+#define CORE_SVC_STACK_SIZE  0x40000U
+static uint8_t *g_svc_stack_pool = NULL;
+static _Atomic uint32_t g_svc_stack_busy[CORE_SVC_STACK_SLOTS];
+
+uintptr_t core_svc_acquire_stack(uint32_t *out_slot) {
+    if (!g_svc_stack_pool || !out_slot) return 0;
+    for (uint32_t i = 0; i < CORE_SVC_STACK_SLOTS; i++) {
+        uint32_t exp = 0;
+        if (atomic_compare_exchange_strong_explicit(
+                &g_svc_stack_busy[i], &exp, 1U,
+                memory_order_acquire, memory_order_relaxed)) {
+            *out_slot = i;
+            return (uintptr_t)(g_svc_stack_pool + ((size_t)(i + 1U) * CORE_SVC_STACK_SIZE));
+        }
+    }
+    return 0;
+}
+
+void core_svc_release_stack(uint32_t slot) {
+    if (slot < CORE_SVC_STACK_SLOTS) {
+        atomic_store_explicit(&g_svc_stack_busy[slot], 0U, memory_order_release);
+    }
+}
+
+static _Atomic mach_port_t g_oz_exc_port = MACH_PORT_NULL;
+static _Atomic uintptr_t g_promon_mh = 0;
+
+static void svc_logf(const char *fmt, ...) __attribute__((noinline, format(printf, 1, 2)));
 static void svc_logf(const char *fmt, ...) {
     if (!g_svc_diag) return;
     char buf[CORE_DIAG_LINE_MAX];
@@ -98,6 +133,15 @@ void core_svc_init(const core_profile_t *profile,
     g_svc_vmg = vm_guard;
     g_svc_sct = sysctl_tracker;
     g_svc_diag = diag_ring;
+    g_trace_svc = (access("/tmp/cn_trace_svc", F_OK) == 0);
+
+    if (!g_svc_stack_pool) {
+        void *p = mmap(NULL, (size_t)CORE_SVC_STACK_SLOTS * CORE_SVC_STACK_SIZE,
+                       PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (p != MAP_FAILED) {
+            g_svc_stack_pool = (uint8_t *)p;
+        }
+    }
 
     uintptr_t raw_start = (uintptr_t)g_static_svc_arena_raw;
     uintptr_t raw_end = raw_start + sizeof(g_static_svc_arena_raw);
@@ -424,8 +468,131 @@ static bool safe_cstr_nonempty(uint64_t ptr_val, const char **out_s) {
     return true;
 }
 
+__attribute__((noinline))
+static int svc_handle_statfs64(core_svc_frame_t *f) {
+    uint32_t carry = 0;
+    const char *p = NULL;
+    if (safe_cstr_nonempty(f->x[0], &p) && core_path_is_restricted(p)) {
+        svc_logf("SVC345_DENY %s", p);
+        f->x[0] = (uint64_t)ENOENT;
+        f->out_carry = 1;
+        return 1;
+    }
+    long r = core_raw_syscall6((uint64_t)SYS_statfs64, f->x[0], f->x[1],
+                               0, 0, 0, 0, &carry);
+    if (!carry && r == 0) {
+        struct statfs *sb = (struct statfs *)(uintptr_t)f->x[1];
+        uint32_t fl = sb->f_flags;
+        if (!core_mount_record_filter(sb->f_mntonname, sb->f_mntfromname,
+                                      sb->f_fstypename, &fl)) {
+            /* If querying a system dir backed by bindfs (e.g. /usr/lib), report root '/' APFS */
+            if (p && strcmp(p, "/usr/lib") == 0) {
+                uint32_t c_root = 0;
+                struct statfs root_sb;
+                if (core_raw_syscall6((uint64_t)SYS_statfs64, (uint64_t)(uintptr_t)"/",
+                                      (uint64_t)(uintptr_t)&root_sb, 0, 0, 0, 0, &c_root) == 0 && !c_root) {
+                    *sb = root_sb;
+                    sb->f_flags |= CORE_MNT_RDONLY;
+                    svc_logf("SVC345_SPOOF_USRLIB");
+                    f->x[0] = 0;
+                    f->out_carry = 0;
+                    return 1;
+                }
+            }
+            svc_logf("SVC345_MNT_DENY %s", p ? p : "?");
+            f->x[0] = (uint64_t)ENOENT;
+            f->out_carry = 1;
+            return 1;
+        }
+        sb->f_flags = fl;
+    }
+    f->x[0] = (uint64_t)r;
+    f->out_carry = carry;
+    return 1;
+}
+
+__attribute__((noinline))
+static int svc_handle_getfsstat64(core_svc_frame_t *f) {
+    struct statfs *tmp = (struct statfs *)calloc(32U, sizeof(struct statfs));
+    if (!tmp) return 0;
+    uint32_t c2 = 0;
+    long r2 = core_raw_syscall6((uint64_t)SYS_getfsstat64, (uint64_t)(uintptr_t)tmp,
+                                32U * sizeof(struct statfs), f->x[2], 0, 0, 0, &c2);
+    if (c2 || r2 < 0) {
+        free(tmp);
+        f->x[0] = (uint64_t)r2;
+        f->out_carry = c2;
+        return 1;
+    }
+    long lim = r2 < 32 ? r2 : 32;
+    struct statfs *dst = (struct statfs *)(uintptr_t)f->x[0];
+    long cap = (dst && f->x[1] >= sizeof(struct statfs))
+                   ? (long)(f->x[1] / sizeof(struct statfs))
+                   : 0;
+    int kept = 0;
+    for (long i = 0; i < lim; i++) {
+        uint32_t fl = tmp[i].f_flags;
+        if (core_mount_record_filter(tmp[i].f_mntonname, tmp[i].f_mntfromname,
+                                     tmp[i].f_fstypename, &fl)) {
+            if (dst && kept < cap) {
+                dst[kept] = tmp[i];
+                dst[kept].f_flags = fl;
+            }
+            kept++;
+        }
+    }
+    free(tmp);
+    int out_n = (dst && kept > cap) ? (int)cap : kept;
+    svc_logf("SVC347 %s raw=%ld out=%d", dst ? "fill" : "probe", r2, out_n);
+    f->x[0] = (uint64_t)out_n;
+    f->out_carry = 0;
+    return 1;
+}
+
+static bool svc_is_bare_mach_thread(void) {
+#if defined(__aarch64__)
+    uintptr_t tpidr = 0;
+    __asm__ volatile("mrs %0, tpidrro_el0" : "=r"(tpidr));
+    uintptr_t tbase = tpidr & ~(uintptr_t)7;
+    if (tbase == 0) return true;
+
+    enum { TBASE_SLOTS = 64 };
+    static _Atomic uintptr_t s_tbase_keys[TBASE_SLOTS];
+    static _Atomic uint8_t s_tbase_vals[TBASE_SLOTS]; /* 1 = pthread, 2 = bare */
+    for (int i = 0; i < TBASE_SLOTS; i++) {
+        uintptr_t k = atomic_load_explicit(&s_tbase_keys[i], memory_order_acquire);
+        if (k == tbase) {
+            uint8_t v = atomic_load_explicit(&s_tbase_vals[i], memory_order_acquire);
+            if (v != 0) return (v == 2);
+        }
+        if (k == 0) break;
+    }
+
+    mach_port_t mth = mach_thread_self();
+    bool is_bare = (pthread_from_mach_thread_np(mth) == NULL);
+    mach_port_deallocate(mach_task_self(), mth);
+
+    for (int i = 0; i < TBASE_SLOTS; i++) {
+        uintptr_t exp = 0;
+        if (atomic_compare_exchange_strong_explicit(
+                &s_tbase_keys[i], &exp, tbase,
+                memory_order_acq_rel, memory_order_acquire) ||
+            exp == tbase) {
+            atomic_store_explicit(&s_tbase_vals[i], is_bare ? 2 : 1, memory_order_release);
+            break;
+        }
+    }
+    return is_bare;
+#else
+    return false;
+#endif
+}
+
 int core_svc_dispatch(core_svc_frame_t *f) {
     if (!f) return 0;
+    if (svc_is_bare_mach_thread()) {
+        return 0;
+    }
     if (g_svc_self_end > g_svc_self_start &&
         f->site >= g_svc_self_start && f->site < g_svc_self_end) {
         return 0;
@@ -434,81 +601,120 @@ int core_svc_dispatch(core_svc_frame_t *f) {
     int sysno = (int)f->sysno;
     uint32_t carry = 0;
 
-    if (sysno != SYS_exit && sysno != 153 && sysno != 199 && sysno != 197 &&
-        sysno != 73 && sysno != 6 && access("/tmp/cn_trace_svc", F_OK) == 0) {
+    if (g_trace_svc && sysno != SYS_exit && sysno != 153 && sysno != 199 && sysno != 197 &&
+        sysno != 73 && sysno != 6 && !(sysno == 92 && (int)f->x[1] == 97)) {
         if (sysno == SYS_open || sysno == SYS_access || sysno == SYS_access_extended ||
             sysno == SYS_stat64 || sysno == SYS_lstat64 || sysno == SYS_statfs64 ||
             sysno == SYS_readlink) {
             const char *p = NULL;
             if (safe_cstr_nonempty(f->x[0], &p)) {
-                svc_logf("SVC_PATH no=%d x1=0x%llx %s", sysno, (unsigned long long)f->x[1], p);
-            } else {
-                svc_logf("SVC_ANY no=%d x0=0x%llx", sysno, (unsigned long long)f->x[0]);
+                svc_logf("SVC_PATH no=%d %s", sysno, p);
             }
-        } else if (sysno == -47) {
-            int32_t msgh_id = (int32_t)(f->x[4] >> 32);
-            uint64_t addr64 = 0, sz64 = 0;
-            if (f->x[0] >= 0x100000000ULL) {
-                const uint32_t *mw = (const uint32_t *)(uintptr_t)f->x[0];
-                addr64 = ((uint64_t)mw[9] << 32) | (uint64_t)mw[8];
-                sz64 = ((uint64_t)mw[11] << 32) | (uint64_t)mw[10];
-            }
-            svc_logf("SVC_M47 id=%d addr=0x%llx sz=0x%llx",
-                     msgh_id, (unsigned long long)addr64, (unsigned long long)sz64);
-        } else {
-            svc_logf("SVC_ANY no=%d x0=0x%llx x1=0x%llx site=0x%llx", sysno,
-                     (unsigned long long)f->x[0], (unsigned long long)f->x[1],
-                     (unsigned long long)f->site);
         }
-        core_next_flush_diag_now();
     }
 
-    if (sysno == SYS_exit) {
-        svc_logf("SVC_EXIT site=0x%llx code=%llu",
-                 (unsigned long long)f->site, (unsigned long long)f->x[0]);
-        core_next_flush_diag_now();
-        return 0;
+    /* Fast in-handler passthrough for synchronous non-blocking kernel MIG RPCs via mach_msg2_trap (-47),
+     * avoiding HW-BP step/rearm latency on Promon integrity/region/thread queries. */
+    if (sysno == -47 && f->x[0] >= 0x100000000ULL) {
+        int32_t mid = (int32_t)(f->x[4] >> 32);
+        if (mid == 4808 || mid == 4801 || mid == 4806 || mid == 3402 || mid == 3404) {
+            if (mid == 4808) {
+                static _Atomic int s_ds_sync = 0;
+                if (atomic_fetch_add(&s_ds_sync, 1) < 4) {
+                    (void)core_hooks_rebind_data_stubs();
+                }
+            }
+            uint64_t a[8];
+            for (int i = 0; i < 8; i++) a[i] = f->x[i];
+            long mr = core_raw_syscall8((uint64_t)(int64_t)-47, a, &carry);
+            f->x[0] = (uint64_t)mr;
+            f->out_carry = carry;
+            return 1;
+        }
     }
 
-    /* Neutralize raw Dopamine jbserver Mach probe (-47 / -31). */
+    /* Scrub CoreNext's exception port from task_get_exception_ports (3414) replies */
+    if (sysno == -47 && f->x[0] >= 0x100000000ULL && (f->x[1] & MACH_RCV_MSG)) {
+        int32_t mid = (int32_t)(f->x[4] >> 32);
+        if (mid == 3414) {
+            uint32_t *mw = (uint32_t *)(uintptr_t)f->x[0];
+            uint64_t a[8];
+            for (int i = 0; i < 8; i++) a[i] = f->x[i];
+            long mr = core_raw_syscall8((uint64_t)(int64_t)-47, a, &carry);
+            mach_port_t ozp = atomic_load_explicit(&g_oz_exc_port, memory_order_acquire);
+            if (mr == 0 && ozp != MACH_PORT_NULL && core_scrub_exc_ports_reply(mw, (uint32_t)ozp)) {
+                mach_port_deallocate(mach_task_self(), ozp);
+                svc_logf("M3414_SCRUB oz=%#x masks=%u", (unsigned)ozp, (unsigned)mw[105]);
+            }
+            f->x[0] = (uint64_t)mr;
+            f->out_carry = carry;
+            return 1;
+        }
+    }
+
+    /* Neutralize raw Dopamine jbserver Mach probe (-47 / -31) without touching TLS
+     * (bare Mach threads from thread_create_running have tpidrro_el0 == 0). */
     if ((sysno == -47 || sysno == -31) && f->x[0] >= 0x100000000ULL) {
-        static _Thread_local bool jb_magic_pending = false;
+        static _Atomic mach_port_t s_jb_pending_mth = MACH_PORT_NULL;
         uint64_t opt = f->x[1];
         uint32_t send_sz = (sysno == -47) ? (uint32_t)(f->x[2] >> 32) : (uint32_t)f->x[2];
         uint32_t rcv_lim = (sysno == -47) ? (uint32_t)f->x[5] : (uint32_t)f->x[3];
         if ((opt & MACH_SEND_MSG) && send_sz >= sizeof(mach_msg_header_t) + 16U) {
             const uint64_t *body = (const uint64_t *)(uintptr_t)(f->x[0] + sizeof(mach_msg_header_t));
             if (body[0] == CORE_JBSERVER_MAGIC) {
-                jb_magic_pending = true;
+                mach_port_t self_mth = mach_thread_self();
+                atomic_store_explicit(&s_jb_pending_mth, self_mth, memory_order_release);
+                mach_port_deallocate(mach_task_self(), self_mth);
                 f->x[0] = MACH_MSG_SUCCESS;
                 f->out_carry = 0;
                 svc_logf("SVC_JBSERVER_DROP sysno=%d", sysno);
                 return 1;
             }
         }
-        if ((opt & MACH_RCV_MSG) && jb_magic_pending) {
-            jb_magic_pending = false;
-            if (rcv_lim >= sizeof(mach_msg_header_t) + 24U) {
-                mach_msg_header_t *hdr = (mach_msg_header_t *)(uintptr_t)f->x[0];
-                hdr->msgh_bits = 0;
-                hdr->msgh_size = sizeof(mach_msg_header_t) + 24U;
-                hdr->msgh_remote_port = MACH_PORT_NULL;
-                hdr->msgh_local_port = MACH_PORT_NULL;
-                uint64_t *body = (uint64_t *)(uintptr_t)(f->x[0] + sizeof(mach_msg_header_t));
-                body[0] = CORE_JBSERVER_MAGIC;
-                body[1] = 0;
-                body[2] = (uint64_t)-1;
-                f->x[0] = MACH_MSG_SUCCESS;
-            } else {
-                f->x[0] = MACH_RCV_TOO_LARGE;
+        mach_port_t pend = atomic_load_explicit(&s_jb_pending_mth, memory_order_acquire);
+        if ((opt & MACH_RCV_MSG) && pend != MACH_PORT_NULL) {
+            mach_port_t self_mth = mach_thread_self();
+            bool match = (pend == self_mth);
+            mach_port_deallocate(mach_task_self(), self_mth);
+            if (match) {
+                atomic_store_explicit(&s_jb_pending_mth, MACH_PORT_NULL, memory_order_release);
+                if (rcv_lim >= sizeof(mach_msg_header_t) + 24U) {
+                    mach_msg_header_t *hdr = (mach_msg_header_t *)(uintptr_t)f->x[0];
+                    hdr->msgh_bits = 0;
+                    hdr->msgh_size = sizeof(mach_msg_header_t) + 24U;
+                    hdr->msgh_remote_port = MACH_PORT_NULL;
+                    hdr->msgh_local_port = MACH_PORT_NULL;
+                    uint64_t *body = (uint64_t *)(uintptr_t)(f->x[0] + sizeof(mach_msg_header_t));
+                    body[0] = CORE_JBSERVER_MAGIC;
+                    body[1] = 0;
+                    body[2] = (uint64_t)-1;
+                    f->x[0] = MACH_MSG_SUCCESS;
+                } else {
+                    f->x[0] = MACH_RCV_TOO_LARGE;
+                }
+                f->out_carry = 0;
+                return 1;
             }
-            f->out_carry = 0;
-            return 1;
         }
     }
 
+    if (sysno == 92 && (int)f->x[1] == 97) {
+        long r = core_raw_syscall6((uint64_t)92, f->x[0], f->x[1], f->x[2], 0, 0, 0, &carry);
+        if (carry || r != 0) {
+            svc_logf("FCNTL97 fd=%lld r=%ld c=%u", (long long)f->x[0], r, carry);
+        }
+        f->x[0] = (uint64_t)r;
+        f->out_carry = carry;
+        return 1;
+    }
+
     if (sysno == SYS_ptrace && (int)f->x[0] == CORE_PT_DENY_ATTACH) {
-        svc_logf("SVC_PTRACE_DENY");
+        static _Atomic int s_pt_cnt = 0;
+        int n = atomic_fetch_add(&s_pt_cnt, 1) + 1;
+        if (n <= 4 || (n % 2000) == 0) {
+            svc_logf("SVC_PTRACE_DENY n=%d lr=%#llx", n, (unsigned long long)core_strip_u64(f->lr));
+            if (n >= 2000) core_next_flush_diag_now();
+        }
         f->x[0] = 0;
         f->out_carry = 0;
         return 1;
@@ -520,10 +726,14 @@ int core_svc_dispatch(core_svc_frame_t *f) {
         return 1;
     }
 
+    if (sysno == SYS_statfs64 && f->x[0] >= 0x100000000ULL && f->x[1] >= 0x100000000ULL) {
+        return svc_handle_statfs64(f);
+    }
+
     /* Path syscalls with path in x0 */
     if (sysno == SYS_access || sysno == SYS_access_extended ||
         sysno == SYS_stat64 || sysno == SYS_lstat64 ||
-        sysno == SYS_statfs64 || sysno == SYS_open ||
+        sysno == SYS_open ||
         sysno == SYS_open_nocancel || sysno == SYS_open_dprotected_np ||
         sysno == SYS_readlink) {
         const char *p = NULL;
@@ -554,37 +764,7 @@ int core_svc_dispatch(core_svc_frame_t *f) {
     }
 
     if (sysno == SYS_getfsstat64) {
-        struct statfs tmp[32];
-        uint32_t c2 = 0;
-        long r2 = core_raw_syscall6((uint64_t)SYS_getfsstat64, (uint64_t)(uintptr_t)tmp,
-                                    sizeof(tmp), f->x[2], 0, 0, 0, &c2);
-        if (c2 || r2 < 0) {
-            f->x[0] = (uint64_t)r2;
-            f->out_carry = c2;
-            return 1;
-        }
-        long lim = r2 < 32 ? r2 : 32;
-        struct statfs *dst = (struct statfs *)(uintptr_t)f->x[0];
-        long cap = (dst && f->x[1] >= sizeof(struct statfs))
-                       ? (long)(f->x[1] / sizeof(struct statfs))
-                       : 0;
-        int kept = 0;
-        for (long i = 0; i < lim; i++) {
-            uint32_t fl = tmp[i].f_flags;
-            if (core_mount_record_filter(tmp[i].f_mntonname, tmp[i].f_mntfromname,
-                                         tmp[i].f_fstypename, &fl)) {
-                if (dst && kept < cap) {
-                    dst[kept] = tmp[i];
-                    dst[kept].f_flags = fl;
-                }
-                kept++;
-            }
-        }
-        int out_n = (dst && kept > cap) ? (int)cap : kept;
-        svc_logf("SVC347 %s raw=%ld out=%d", dst ? "fill" : "probe", r2, out_n);
-        f->x[0] = (uint64_t)out_n;
-        f->out_carry = 0;
-        return 1;
+        return svc_handle_getfsstat64(f);
     }
 
     if (sysno == SYS_sysctl && f->x[0] && f->x[1] > 0 && f->x[1] <= CORE_SYSCTL_MAX_DEPTH) {
@@ -768,12 +948,14 @@ static const uint8_t kOzLivenessUuid[16] = {
 };
 #define CORE_OZ_SVC_THUNK_OFF 0xec3cULL
 #define CORE_OZ_DBG_BCR       0x1e1ULL
+#define CORE_OZ_DBG_WCR       ((0xffULL << 5) | (2ULL << 3) | (2ULL << 1) | 1ULL)
 
 #define CORE_MAX_HW_BPS 6
 enum {
     CORE_HW_KIND_NONE = 0,
     CORE_HW_KIND_OZ = 1,
     CORE_HW_KIND_SVC = 2,
+    CORE_HW_KIND_LOG = 3,
 };
 typedef struct {
     uintptr_t addr;
@@ -782,12 +964,45 @@ typedef struct {
 
 static core_hw_bp_t g_hw_bps[CORE_MAX_HW_BPS];
 static _Atomic size_t g_hw_bp_count = 0;
-static _Atomic mach_port_t g_oz_exc_port = MACH_PORT_NULL;
+static _Atomic mach_port_t g_oz_recv_mth = MACH_PORT_NULL;
+static _Atomic mach_port_t g_oz_watch_mth = MACH_PORT_NULL;
 static _Atomic bool g_oz_started = false;
 static mach_port_t g_oz_rearm_thread = MACH_PORT_NULL;
 static size_t g_oz_rearm_slot = 0;
+static uintptr_t g_oz_rearm_pc = 0;
 static bool g_oz_need_rearm = false;
 static _Atomic bool g_hw_stepping = false;
+static _Atomic uintptr_t g_promon_slot = 0;
+static _Atomic uintptr_t g_promon_watch_slot = 0;
+
+static void hw_arm_all_threads(bool log_first);
+static void hw_arm_single_thread(thread_act_t th);
+static bool hw_add_site(uintptr_t addr, int kind);
+
+static bool insn_is_svc_ret(uintptr_t addr) {
+    if (addr < 0x100000000ULL || (addr & 3U) != 0) return false;
+    uint32_t w[2] = {0, 0};
+    vm_size_t got = 0;
+    if (vm_read_overwrite(mach_task_self(), (vm_address_t)addr,
+                          sizeof(w), (vm_address_t)w, &got) != KERN_SUCCESS || got < sizeof(w)) {
+        return false;
+    }
+    return (w[0] == CORE_ARM64_SVC_80 && w[1] == CORE_ARM64_RET);
+}
+
+static uintptr_t extract_store_val_x(const arm_thread_state64_t *st, uint32_t insn) {
+    uint32_t rt = 31;
+    if ((insn & 0xffc00000U) == 0xf9000000U || /* STR Xn, [Xm, #imm] */
+        (insn & 0xffe00c00U) == 0xf8000000U || /* STUR Xn, [Xm, #simm] / pre/post */
+        (insn & 0xffe00c00U) == 0xf8200800U || /* STR Xn, [Xm, Xo] */
+        (insn & 0xfe400000U) == 0xa8000000U) { /* STP Xt, Xt2, [...] */
+        rt = insn & 0x1fU;
+    }
+    if (rt < 29U) return (uintptr_t)core_strip_u64(st->__x[rt]);
+    if (rt == 29U) return (uintptr_t)core_strip_u64((uint64_t)arm_thread_state64_get_fp(*st));
+    if (rt == 30U) return (uintptr_t)core_strip_u64((uint64_t)arm_thread_state64_get_lr(*st));
+    return 0;
+}
 
 static void oz_set_pc(arm_thread_state64_t *ts, uintptr_t pc) {
 #if __has_feature(ptrauth_calls) && defined(__LP64__)
@@ -822,11 +1037,24 @@ static void hw_arm_all_threads(bool log_first) {
         dbg.__bvr[k] = (uint64_t)g_hw_bps[k].addr;
         dbg.__bcr[k] = CORE_OZ_DBG_BCR;
     }
+    uintptr_t ws = atomic_load_explicit(&g_promon_watch_slot, memory_order_acquire);
+    if (ws != 0) {
+        dbg.__wvr[0] = (uint64_t)ws;
+        dbg.__wcr[0] = CORE_OZ_DBG_WCR;
+    }
 
+    kern_return_t tsk_kr = task_set_state(mach_task_self(), ARM_DEBUG_STATE64,
+                                          (thread_state_t)&dbg, ARM_DEBUG_STATE64_COUNT);
     int ok = 0;
     uint64_t rb_bvr0 = 0, rb_bcr0 = 0;
     size_t armed_slots = cnt;
+    mach_port_t rmth = atomic_load_explicit(&g_oz_recv_mth, memory_order_acquire);
+    mach_port_t wmth = atomic_load_explicit(&g_oz_watch_mth, memory_order_acquire);
     for (mach_msg_type_number_t i = 0; i < n; i++) {
+        if (list[i] == rmth || list[i] == wmth) {
+            mach_port_deallocate(mach_task_self(), list[i]);
+            continue;
+        }
         kern_return_t sk = thread_set_state(list[i], ARM_DEBUG_STATE64,
                                             (thread_state_t)&dbg, ARM_DEBUG_STATE64_COUNT);
         if (sk != KERN_SUCCESS && armed_slots > 4) {
@@ -852,14 +1080,15 @@ static void hw_arm_all_threads(bool log_first) {
     }
     vm_deallocate(mach_task_self(), (vm_address_t)list, n * sizeof(thread_t));
     if (log_first) {
-        svc_logf("HW_ARM ok=%d/%u slots=%zu bvr0=%#llx bcr0=%#llx",
-                 ok, (unsigned)n, armed_slots,
+        svc_logf("HW_ARM ok=%d/%u slots=%zu tsk_kr=%d bvr0=%#llx bcr0=%#llx",
+                 ok, (unsigned)n, armed_slots, (int)tsk_kr,
                  (unsigned long long)rb_bvr0, (unsigned long long)rb_bcr0);
     }
 }
 
 static void *oz_watch_thread(void *arg) {
     (void)arg;
+    atomic_store_explicit(&g_oz_watch_mth, pthread_mach_thread_np(pthread_self()), memory_order_release);
     mach_port_t port = atomic_load_explicit(&g_oz_exc_port, memory_order_acquire);
     if (port == MACH_PORT_NULL) return NULL;
 
@@ -879,6 +1108,20 @@ static void *oz_watch_thread(void *arg) {
             core_next_flush_diag_now();
         }
         if (!atomic_load_explicit(&g_hw_stepping, memory_order_acquire)) {
+            uintptr_t ps = atomic_load_explicit(&g_promon_slot, memory_order_acquire);
+            if (ps != 0) {
+                uint64_t cur_val = 0;
+                vm_size_t got = 0;
+                if (vm_read_overwrite(mach_task_self(), (vm_address_t)ps,
+                                      sizeof(cur_val), (vm_address_t)&cur_val, &got) == KERN_SUCCESS &&
+                    got == sizeof(cur_val)) {
+                    uintptr_t cand = (uintptr_t)core_strip_u64(cur_val);
+                    if (cand != 0 && insn_is_svc_ret(cand) && hw_add_site(cand, CORE_HW_KIND_SVC)) {
+                        svc_logf("PROMON_SLOT_POLL ms=%u new=%#llx", ms, (unsigned long long)cand);
+                        core_next_flush_diag_now();
+                    }
+                }
+            }
             hw_arm_all_threads(false);
         }
         struct timespec iv = { 0, 5L * 1000L * 1000L };
@@ -888,6 +1131,7 @@ static void *oz_watch_thread(void *arg) {
 }
 
 static kern_return_t oz_handle_exc(exception_type_t type, mach_port_t thread,
+                                   const integer_t *code, mach_msg_type_number_t code_cnt,
                                    int flavor, thread_state_t old_st,
                                    mach_msg_type_number_t old_cnt,
                                    thread_state_t new_st,
@@ -896,6 +1140,11 @@ static kern_return_t oz_handle_exc(exception_type_t type, mach_port_t thread,
     if (old_cnt > cap) old_cnt = cap;
     memcpy(new_st, old_st, (size_t)old_cnt * sizeof(natural_t));
     *new_cnt = old_cnt;
+
+    if (type != EXC_BREAKPOINT) {
+        *new_cnt = 0;
+        return KERN_FAILURE;
+    }
 
     size_t cnt = atomic_load_explicit(&g_hw_bp_count, memory_order_acquire);
     if (type == EXC_BREAKPOINT && flavor == ARM_THREAD_STATE64 &&
@@ -940,25 +1189,44 @@ static kern_return_t oz_handle_exc(exception_type_t type, mach_port_t thread,
                     }
                 }
             } else if (kind == CORE_HW_KIND_SVC) {
+                /* Keep Promon's __DATA syscall slot intact (pointing to `svc #0x80; ret`)
+                 * so integrity checks over the slot's target instructions pass natively. */
                 core_svc_frame_t frame;
                 memset(&frame, 0, sizeof(frame));
                 frame.sysno = (int64_t)(int32_t)st->__x[16];
-                for (int j = 0; j < 6; j++) frame.x[j] = st->__x[j];
+                for (int j = 0; j < 8; j++) frame.x[j] = st->__x[j];
+                frame.lr = (uint64_t)arm_thread_state64_get_lr(*st);
                 frame.site = (uint64_t)pc;
+                frame.pad = (uint64_t)arm_thread_state64_get_fp(*st);
                 int handled = core_svc_dispatch(&frame);
-                static _Atomic int s_svc_hit_log = 0;
-                if (atomic_fetch_add(&s_svc_hit_log, 1) < 20) {
-                    svc_logf("LICEL_HW sys=%lld h=%d r=%llu c=%u site=%#llx",
-                             (long long)frame.sysno, handled,
-                             (unsigned long long)frame.x[0],
-                             (unsigned)frame.out_carry,
-                             (unsigned long long)pc);
-                }
                 if (handled) {
                     st->__x[0] = frame.x[0];
                     st->__cpsr = (st->__cpsr & ~(1U << 29)) | ((uint32_t)(frame.out_carry & 1U) << 29);
                     oz_set_pc(st, pc + 4);
                     return KERN_SUCCESS;
+                }
+                /* Fast in-handler passthrough for non-blocking `svc #0x80; ret` traps:
+                 * avoids disarm/step/rearm overhead on high-volume BSD calls and task-scoped VM traps. */
+                if (*(const uint32_t *)(pc + 4) == CORE_ARM64_RET) {
+                    int sn = (int)frame.sysno;
+                    if (sn == 153 || sn == 199 || sn == 6 || sn == 5 || sn == 398 ||
+                        sn == 33 || sn == 58 || sn == 202 || sn == 336 ||
+                        sn == 338 || sn == 339 || sn == 340 || sn == 344 ||
+                        sn == 345 || sn == 346 || sn == 347 ||
+                        sn == 20 || sn == 39 || sn == 24 || sn == 47 || sn == 116 ||
+                        sn == 197 || sn == 73 || sn == 74 || sn == 294 ||
+                        sn == -10 || sn == -12 || sn == -14 || sn == -15) {
+                        uint64_t args[8];
+                        for (int j = 0; j < 8; j++) args[j] = st->__x[j];
+                        uint32_t carry = 0;
+                        long rv = core_raw_syscall8((uint64_t)(int64_t)sn, args, &carry);
+                        st->__x[0] = (uint64_t)rv;
+                        if (sn >= 0) {
+                            st->__cpsr = (st->__cpsr & ~(1U << 29)) | ((carry & 1U) << 29);
+                        }
+                        oz_set_pc(st, pc + 4);
+                        return KERN_SUCCESS;
+                    }
                 }
             }
             /* Step past this non-forged site by disarming slot hit_idx briefly. */
@@ -977,6 +1245,48 @@ static kern_return_t oz_handle_exc(exception_type_t type, mach_port_t thread,
             }
             return KERN_SUCCESS;
         }
+        uintptr_t ws = atomic_load_explicit(&g_promon_watch_slot, memory_order_acquire);
+        if (ws != 0) {
+            uint32_t insn = *(const uint32_t *)pc;
+            bool is_brk = ((insn & 0xffe0001fU) == 0xd4200000U);
+            bool da_trap = (code && code_cnt >= 1 && (uint32_t)code[0] == 0x102U);
+            if (!is_brk && da_trap) {
+                uintptr_t cand = extract_store_val_x(st, insn);
+                uint64_t cur = *(const uint64_t *)ws;
+                uintptr_t mh_base = atomic_load_explicit(&g_promon_mh, memory_order_acquire);
+                uintptr_t pc_rva = (mh_base && pc > mh_base && pc < mh_base + 0x2000000ULL) ? (pc - mh_base) : pc;
+                bool added = (cand != 0 && insn_is_svc_ret(cand) && hw_add_site(cand, CORE_HW_KIND_SVC));
+                svc_logf("PROMON_SLOT_WR pc=%#llx insn=%#x cand=%#llx cur=%#llx added=%d",
+                         (unsigned long long)pc_rva, insn,
+                         (unsigned long long)cand, (unsigned long long)cur, added ? 1 : 0);
+                core_next_flush_diag_now();
+                if (added) {
+                    hw_arm_all_threads(false);
+                }
+                /* Let the store execute untouched (never mutate *slot_p), then step and re-arm WVR0. */
+                arm_debug_state64_t dbg;
+                mach_msg_type_number_t dc = ARM_DEBUG_STATE64_COUNT;
+                memset(&dbg, 0, sizeof(dbg));
+                if (thread != MACH_PORT_NULL &&
+                    thread_get_state(thread, ARM_DEBUG_STATE64, (thread_state_t)&dbg, &dc) == KERN_SUCCESS) {
+                    size_t ncnt = atomic_load_explicit(&g_hw_bp_count, memory_order_acquire);
+                    if (ncnt > CORE_MAX_HW_BPS) ncnt = CORE_MAX_HW_BPS;
+                    for (size_t k = 0; k < ncnt; k++) {
+                        dbg.__bvr[k] = (uint64_t)g_hw_bps[k].addr;
+                        dbg.__bcr[k] = CORE_OZ_DBG_BCR;
+                    }
+                    dbg.__wcr[0] = 0;
+                    (void)thread_set_state(thread, ARM_DEBUG_STATE64,
+                                           (thread_state_t)&dbg, ARM_DEBUG_STATE64_COUNT);
+                    g_oz_rearm_slot = SIZE_MAX;
+                    g_oz_rearm_pc = pc;
+                    g_oz_rearm_thread = thread;
+                    g_oz_need_rearm = true;
+                    atomic_store_explicit(&g_hw_stepping, true, memory_order_release);
+                }
+                return KERN_SUCCESS;
+            }
+        }
     }
     *new_cnt = 0;
     return KERN_FAILURE;
@@ -984,6 +1294,7 @@ static kern_return_t oz_handle_exc(exception_type_t type, mach_port_t thread,
 
 static void *oz_exc_recv_thread(void *arg) {
     (void)arg;
+    atomic_store_explicit(&g_oz_recv_mth, pthread_mach_thread_np(pthread_self()), memory_order_release);
     static __Request__exception_raise_state_identity_t req;
     static __Reply__exception_raise_state_identity_t rep;
     mach_port_t port = atomic_load_explicit(&g_oz_exc_port, memory_order_acquire);
@@ -1009,7 +1320,8 @@ static void *oz_exc_recv_thread(void *arg) {
         mach_msg_type_number_t new_cnt = sizeof(rep.new_state) / sizeof(natural_t);
         g_oz_need_rearm = false;
         g_oz_rearm_thread = MACH_PORT_NULL;
-        kern_return_t kr = oz_handle_exc(req.exception, req.thread.name, req.flavor,
+        kern_return_t kr = oz_handle_exc(req.exception, req.thread.name,
+                                         req.code, req.codeCnt, req.flavor,
                                          (thread_state_t)req.old_state, req.old_stateCnt,
                                          (thread_state_t)rep.new_state, &new_cnt);
 
@@ -1030,27 +1342,40 @@ static void *oz_exc_recv_thread(void *arg) {
 
         if (g_oz_need_rearm && g_oz_rearm_thread != MACH_PORT_NULL) {
             size_t slot = g_oz_rearm_slot;
-            uintptr_t site = (slot < CORE_MAX_HW_BPS) ? g_hw_bps[slot].addr : 0;
+            uintptr_t site = (slot < CORE_MAX_HW_BPS) ? g_hw_bps[slot].addr : g_oz_rearm_pc;
             for (int i = 0; i < 40; i++) {
                 arm_thread_state64_t ts;
                 mach_msg_type_number_t sc = ARM_THREAD_STATE64_COUNT;
                 usleep(50);
                 memset(&ts, 0, sizeof(ts));
                 if (thread_get_state(g_oz_rearm_thread, ARM_THREAD_STATE64, (thread_state_t)&ts, &sc) != KERN_SUCCESS ||
-                    (uintptr_t)arm_thread_state64_get_pc(ts) != site) {
+                    (site != 0 && (uintptr_t)arm_thread_state64_get_pc(ts) != site)) {
                     break;
                 }
             }
-            arm_debug_state64_t dbg;
-            mach_msg_type_number_t dc = ARM_DEBUG_STATE64_COUNT;
-            memset(&dbg, 0, sizeof(dbg));
-            if (site != 0 &&
-                thread_get_state(g_oz_rearm_thread, ARM_DEBUG_STATE64, (thread_state_t)&dbg, &dc) == KERN_SUCCESS) {
-                dbg.__bvr[slot] = (uint64_t)site;
-                dbg.__bcr[slot] = CORE_OZ_DBG_BCR;
-                (void)thread_set_state(g_oz_rearm_thread, ARM_DEBUG_STATE64,
-                                       (thread_state_t)&dbg, ARM_DEBUG_STATE64_COUNT);
+            if (slot == SIZE_MAX) {
+                uintptr_t ws = atomic_load_explicit(&g_promon_watch_slot, memory_order_acquire);
+                if (ws != 0) {
+                    uintptr_t post = (uintptr_t)core_strip_u64(*(volatile uint64_t *)ws);
+                    if (post != 0 && insn_is_svc_ret(post) && hw_add_site(post, CORE_HW_KIND_SVC)) {
+                        svc_logf("PROMON_SLOT_POST post=%#llx", (unsigned long long)post);
+                        core_next_flush_diag_now();
+                        hw_arm_all_threads(false);
+                    }
+                }
+                hw_arm_single_thread(g_oz_rearm_thread);
+            } else if (site != 0) {
+                arm_debug_state64_t dbg;
+                mach_msg_type_number_t dc = ARM_DEBUG_STATE64_COUNT;
+                memset(&dbg, 0, sizeof(dbg));
+                if (thread_get_state(g_oz_rearm_thread, ARM_DEBUG_STATE64, (thread_state_t)&dbg, &dc) == KERN_SUCCESS) {
+                    dbg.__bvr[slot] = (uint64_t)site;
+                    dbg.__bcr[slot] = CORE_OZ_DBG_BCR;
+                    (void)thread_set_state(g_oz_rearm_thread, ARM_DEBUG_STATE64,
+                                           (thread_state_t)&dbg, ARM_DEBUG_STATE64_COUNT);
+                }
             }
+            g_oz_rearm_pc = 0;
             atomic_store_explicit(&g_hw_stepping, false, memory_order_release);
         }
         if (req.msgh_body.msgh_descriptor_count > 0) {
@@ -1061,6 +1386,50 @@ static void *oz_exc_recv_thread(void *arg) {
         }
     }
     return NULL;
+}
+
+static pthread_introspection_hook_t g_prev_introspection_hook = NULL;
+
+static void hw_arm_single_thread(thread_act_t th) {
+    size_t cnt = atomic_load_explicit(&g_hw_bp_count, memory_order_acquire);
+    if (cnt == 0 || th == MACH_PORT_NULL) return;
+    if (cnt > CORE_MAX_HW_BPS) cnt = CORE_MAX_HW_BPS;
+
+    arm_debug_state64_t dbg;
+    memset(&dbg, 0, sizeof(dbg));
+    for (size_t k = 0; k < cnt; k++) {
+        dbg.__bvr[k] = (uint64_t)g_hw_bps[k].addr;
+        dbg.__bcr[k] = CORE_OZ_DBG_BCR;
+    }
+    uintptr_t ws = atomic_load_explicit(&g_promon_watch_slot, memory_order_acquire);
+    if (ws != 0) {
+        dbg.__wvr[0] = (uint64_t)ws;
+        dbg.__wcr[0] = CORE_OZ_DBG_WCR;
+    }
+    if (thread_set_state(th, ARM_DEBUG_STATE64, (thread_state_t)&dbg,
+                         ARM_DEBUG_STATE64_COUNT) != KERN_SUCCESS && cnt > 4) {
+        for (size_t k = 4; k < cnt; k++) {
+            dbg.__bvr[k] = 0;
+            dbg.__bcr[k] = 0;
+        }
+        (void)thread_set_state(th, ARM_DEBUG_STATE64, (thread_state_t)&dbg,
+                               ARM_DEBUG_STATE64_COUNT);
+    }
+}
+
+static void hw_pthread_introspection_cb(unsigned int event, pthread_t thread,
+                                        void *addr, size_t size) {
+    if (g_prev_introspection_hook) {
+        g_prev_introspection_hook(event, thread, addr, size);
+    }
+    if (event == PTHREAD_INTROSPECTION_THREAD_START && thread) {
+        mach_port_t mth = pthread_mach_thread_np(thread);
+        mach_port_t rmth = atomic_load_explicit(&g_oz_recv_mth, memory_order_acquire);
+        mach_port_t wmth = atomic_load_explicit(&g_oz_watch_mth, memory_order_acquire);
+        if (mth != MACH_PORT_NULL && mth != rmth && mth != wmth) {
+            hw_arm_single_thread(mth);
+        }
+    }
 }
 
 static kern_return_t hw_ensure_started(void) {
@@ -1076,29 +1445,69 @@ static kern_return_t hw_ensure_started(void) {
         return kr;
     }
     atomic_store_explicit(&g_oz_exc_port, port, memory_order_release);
-    kr = task_set_exception_ports(mach_task_self(), EXC_MASK_BREAKPOINT,
+    g_prev_introspection_hook = pthread_introspection_hook_install(hw_pthread_introspection_cb);
+    kr = task_set_exception_ports(mach_task_self(),
+                                  EXC_MASK_BREAKPOINT | EXC_MASK_BAD_ACCESS | EXC_MASK_BAD_INSTRUCTION | EXC_MASK_ARITHMETIC,
                                   port, EXCEPTION_STATE_IDENTITY, ARM_THREAD_STATE64);
 
-    pthread_attr_t attr;
-    if (pthread_attr_init(&attr) == 0) {
-        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-        pthread_t th1, th2;
-        pthread_create(&th1, &attr, oz_exc_recv_thread, NULL);
-        pthread_create(&th2, &attr, oz_watch_thread, NULL);
-        pthread_attr_destroy(&attr);
+    dispatch_queue_t q = dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0);
+    if (q) {
+        dispatch_async(q, ^{
+            (void)oz_exc_recv_thread(NULL);
+        });
+        dispatch_async(q, ^{
+            (void)oz_watch_thread(NULL);
+        });
+    } else {
+        pthread_attr_t attr;
+        if (pthread_attr_init(&attr) == 0) {
+            pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+            pthread_t th1, th2;
+            pthread_create(&th1, &attr, oz_exc_recv_thread, NULL);
+            pthread_create(&th2, &attr, oz_watch_thread, NULL);
+            pthread_attr_destroy(&attr);
+        }
     }
     return kr;
 }
 
-static void hw_add_site(uintptr_t addr, int kind) {
-    size_t cnt = atomic_load_explicit(&g_hw_bp_count, memory_order_acquire);
+static atomic_flag s_bp_lock = ATOMIC_FLAG_INIT;
+
+static bool hw_add_site(uintptr_t addr, int kind) {
+    while (atomic_flag_test_and_set_explicit(&s_bp_lock, memory_order_acquire)) {}
+    size_t cnt = atomic_load_explicit(&g_hw_bp_count, memory_order_relaxed);
+    if (cnt > CORE_MAX_HW_BPS) cnt = CORE_MAX_HW_BPS;
     for (size_t i = 0; i < cnt; i++) {
-        if (g_hw_bps[i].addr == addr) return;
+        if (g_hw_bps[i].addr == addr) {
+            atomic_flag_clear_explicit(&s_bp_lock, memory_order_release);
+            return false;
+        }
     }
-    if (cnt >= CORE_MAX_HW_BPS) return;
-    g_hw_bps[cnt].addr = addr;
-    g_hw_bps[cnt].kind = kind;
+    if (cnt >= CORE_MAX_HW_BPS) {
+        if (kind == CORE_HW_KIND_SVC && g_hw_bps[cnt - 1].kind == CORE_HW_KIND_LOG) {
+            cnt--;
+        } else {
+            atomic_flag_clear_explicit(&s_bp_lock, memory_order_release);
+            return false;
+        }
+    }
+    size_t pos = cnt;
+    if (kind == CORE_HW_KIND_SVC) {
+        for (size_t i = 0; i < cnt; i++) {
+            if (g_hw_bps[i].kind != CORE_HW_KIND_SVC) {
+                pos = i;
+                break;
+            }
+        }
+        for (size_t i = cnt; i > pos; i--) {
+            g_hw_bps[i] = g_hw_bps[i - 1];
+        }
+    }
+    g_hw_bps[pos].addr = addr;
+    g_hw_bps[pos].kind = kind;
     atomic_store_explicit(&g_hw_bp_count, cnt + 1, memory_order_release);
+    atomic_flag_clear_explicit(&s_bp_lock, memory_order_release);
+    return true;
 }
 
 void core_svc_arm_oz_hwforge(const void *mh, const char *path) {
@@ -1174,6 +1583,90 @@ void core_svc_arm_licel_hw(const void *mh, const char *path) {
         hw_arm_all_threads(true);
         svc_logf("LICEL_HW_ARMED count=%zu kr=%d", added, (int)kr);
     }
+}
+
+void core_svc_arm_promon_hw(const void *mh, const char *path) {
+    if (!mh || mh == NULL) return;
+    const struct mach_header_64 *mh64 = (const struct mach_header_64 *)mh;
+    if (mh64->magic != MH_MAGIC_64) return;
+    core_rebind_image_t img;
+    core_rebind_parse_image(&img, mh);
+
+    uintptr_t found_site = 0;
+    uintptr_t found_slot = 0;
+    const uint8_t *lc = (const uint8_t *)(mh64 + 1);
+    for (uint32_t ci = 0; ci < mh64->ncmds; ci++) {
+        const struct load_command *cmd = (const struct load_command *)lc;
+        if (cmd->cmd == LC_SEGMENT_64) {
+            const struct segment_command_64 *seg = (const struct segment_command_64 *)lc;
+            if (strncmp(seg->segname, "__TEXT", 6) == 0) {
+                const struct section_64 *sec = (const struct section_64 *)(seg + 1);
+                for (uint32_t si = 0; si < seg->nsects; si++) {
+                    if (strncmp(sec[si].sectname, "__const", 7) == 0 && sec[si].size >= 12 && found_site == 0) {
+                        const uint8_t *p = (const uint8_t *)(uintptr_t)((intptr_t)sec[si].addr + (intptr_t)img.slide);
+                        size_t sz = (size_t)sec[si].size;
+                        for (size_t off = 0; off + 12 <= sz; off += 4) {
+                            uint32_t w0 = 0, w1 = 0, w2 = 0;
+                            memcpy(&w0, p + off, 4);
+                            memcpy(&w1, p + off + 4, 4);
+                            memcpy(&w2, p + off + 8, 4);
+                            if (w0 == CORE_ARM64_SVC_80 && w1 == CORE_ARM64_RET && w2 == 0xd4200020U) {
+                                found_site = (uintptr_t)(p + off);
+                                break;
+                            }
+                        }
+                    } else if (strncmp(sec[si].sectname, "__text", 6) == 0 && sec[si].size >= 16 && found_slot == 0) {
+                        const uint8_t *p = (const uint8_t *)(uintptr_t)((intptr_t)sec[si].addr + (intptr_t)img.slide);
+                        size_t sz = (size_t)sec[si].size;
+                        for (size_t off = 0; off + 16 <= sz; off += 4) {
+                            uint32_t w0 = 0, w1 = 0, w2 = 0, w3 = 0;
+                            memcpy(&w0, p + off, 4);
+                            memcpy(&w1, p + off + 4, 4);
+                            memcpy(&w2, p + off + 8, 4);
+                            memcpy(&w3, p + off + 12, 4);
+                            /* adrp x17, #page; add x17, x17, #off; ldr x17, [x17]; blr x17 */
+                            if (w3 == 0xd63f0220U && w2 == 0xf9400231U &&
+                                (w0 & 0x9f00001fU) == 0x90000011U &&
+                                (w1 & 0xffc003ffU) == 0x91000231U) {
+                                int64_t immlo = (int64_t)((w0 >> 29) & 3U);
+                                int64_t immhi = (int64_t)((w0 >> 5) & 0x7ffffU);
+                                int64_t page_off = ((immhi << 2) | immlo) << 12;
+                                if (page_off & (1LL << 32)) page_off -= (1LL << 33);
+                                uint64_t pc = (uint64_t)(uintptr_t)(p + off);
+                                found_slot = (uintptr_t)((int64_t)(pc & ~0xfffULL) + page_off + (int64_t)((w1 >> 10) & 0xfffU));
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (cmd->cmdsize == 0) break;
+        lc += cmd->cmdsize;
+    }
+    if (found_site != 0) {
+        if (found_slot != 0) {
+            atomic_store_explicit(&g_promon_slot, found_slot, memory_order_release);
+            atomic_store_explicit(&g_promon_watch_slot, found_slot, memory_order_release);
+        }
+        atomic_store_explicit(&g_promon_mh, (uintptr_t)mh, memory_order_release);
+        hw_add_site(found_site, CORE_HW_KIND_SVC);
+        if (found_slot != 0) {
+            uintptr_t cur = (uintptr_t)core_strip_u64(*(const uint64_t *)found_slot);
+            if (cur != 0 && insn_is_svc_ret(cur)) {
+                hw_add_site(cur, CORE_HW_KIND_SVC);
+            }
+        }
+        kern_return_t kr = hw_ensure_started();
+        hw_arm_all_threads(true);
+        svc_logf("PROMON_HW_ARMED site=%p slot=%p kr=%d path=%s",
+                 (const void *)found_site, (const void *)found_slot, (int)kr, path ? path : "?");
+    }
+}
+
+bool core_svc_is_promon_image(const void *mh) {
+    if (!mh) return false;
+    return (uintptr_t)mh == atomic_load_explicit(&g_promon_mh, memory_order_acquire);
 }
 
 bool core_svc_hw_active(void) {

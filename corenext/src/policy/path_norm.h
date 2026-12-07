@@ -54,4 +54,11 @@ bool core_sockaddr_is_restricted_probe(const void *addr, uint32_t addrlen);
  */
 void core_scrub_proc_info(int pid, int self_pid, int flavor, void *buf, int len);
 
+/**
+ * Remove CoreNext's own exception handler port (`ozp`) from a MIG
+ * `task_get_exception_ports` (3414) reply buffer and coalesce empty slots.
+ * Returns true if at least one matching port descriptor was stripped.
+ */
+bool core_scrub_exc_ports_reply(uint32_t *mw, uint32_t ozp);
+
 #endif

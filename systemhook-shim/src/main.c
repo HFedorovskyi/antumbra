@@ -600,6 +600,14 @@ __attribute__((constructor)) static void initializer(void)
 		}
 	}
 
+	bool cn_have_exec = (load_executable_path() == 0);
+	core_guard_decision_t cn_dec;
+	core_guard_state_t cn_state;
+	memset(&cn_dec, 0, sizeof(cn_dec));
+	memset(&cn_state, 0, sizeof(cn_state));
+	bool cn_use = cn_have_exec ? eval_corenext_guard(&cn_dec, &cn_state) : false;
+	bool cn_skip_text_hooks = (cn_use && cn_dec.tier >= CORE_GUARD_TIER_HARDENED);
+
 	// On iOS 26+, hooks have to be applied through hookd
 	if (__builtin_available(iOS 19.0, *)) {
 
@@ -617,17 +625,19 @@ __attribute__((constructor)) static void initializer(void)
 			hookd_send_msg = dyld_jbclient_mach_hookd_send_msg;
 		}
 
-		if (process_requires_hookd()) {
+		if (!cn_skip_text_hooks && process_requires_hookd()) {
 			litehook_hook_memory = litehook_hook_memory_hookd;
 			litehook_hook_function(mach_vm_protect, mach_vm_protect_fixed);
 			init_hookd_external_support();
 		}
 	}
 
-	// Apply posix_spawn / execve hooks
+	// Apply posix_spawn / execve hooks (skip inline __TEXT patches on Hardened targets so DSC hashes stay intact)
 	if (__builtin_available(iOS 16.0, *)) {
-		litehook_hook_function(__posix_spawn, __posix_spawn_hook);
-		litehook_hook_function(__execve,      __execve_hook);
+		if (!cn_skip_text_hooks) {
+			litehook_hook_function(__posix_spawn, __posix_spawn_hook);
+			litehook_hook_function(__execve,      __execve_hook);
+		}
 	}
 	else {
 		// On iOS 15 there is a way to hook posix_spawn and execve without doing instruction replacements
@@ -642,9 +652,11 @@ __attribute__((constructor)) static void initializer(void)
 
 	// Hook the dyld_shared_cache __fcntl to jump to the dyld __fcntl instead
 	// This makes it so that library validation is also bypassed if someone calls fcntl in userspace to attach a signature manually
-	void *dyld___fcntl = litehook_find_symbol(get_dyld_mach_header(), "___fcntl");
-	extern int __fcntl(int fd, int op, ... /* arg */ );
-	litehook_hook_function(__fcntl, dyld___fcntl);
+	if (!cn_skip_text_hooks) {
+		void *dyld___fcntl = litehook_find_symbol(get_dyld_mach_header(), "___fcntl");
+		extern int __fcntl(int fd, int op, ... /* arg */ );
+		litehook_hook_function(__fcntl, dyld___fcntl);
+	}
 
 	// Initialize stuff neccessary for sandbox_apply hook
 	gLibSandboxHandle = dlopen("/usr/lib/libsandbox.1.dylib", RTLD_FIRST | RTLD_LOCAL | RTLD_LAZY);
@@ -668,12 +680,12 @@ __attribute__((constructor)) static void initializer(void)
 #ifdef __arm64e__
 	// Since pages have been modified in this process, we need to load forkfix to ensure forking will work
 	// Optimization: If the process cannot fork at all due to sandbox, we don't need to do anything
-	if (sandbox_check(getpid(), "process-fork", SANDBOX_CHECK_NO_REPORT, NULL) == 0) {
+	if (!cn_skip_text_hooks && sandbox_check(getpid(), "process-fork", SANDBOX_CHECK_NO_REPORT, NULL) == 0) {
 		dlopen(JBROOT_PATH("/basebin/forkfix.dylib"), RTLD_NOW);
 	}
 #endif
 
-	if (load_executable_path() == 0) {
+	if (cn_have_exec) {
 		// Load rootlesshooks / watchdoghook when neccessary
 		if (!strcmp(gExecutablePath, "/usr/sbin/cfprefsd") ||
 			!strcmp(gExecutablePath, "/System/Library/CoreServices/SpringBoard.app/SpringBoard") ||
@@ -689,29 +701,28 @@ __attribute__((constructor)) static void initializer(void)
 		// since we want to keep hooks minimal and debugserver is the only thing I can think of that would
 		// call ptrace and expect it to allow invalid pages, we only hook it in debugserver
 		// this check is a bit shit since we rely on the name of the binary, but who cares ¯\_(ツ)_/¯
-		if (string_has_suffix(gExecutablePath, "/debugserver")) {
+		if (!cn_skip_text_hooks && string_has_suffix(gExecutablePath, "/debugserver")) {
 			litehook_hook_function(ptrace, ptrace_hook);
 		}
 
 #ifndef __arm64e__
-		// On arm64, writing to executable pages removes CS_VALID from the csflags of the process
-		// These hooks are neccessary to get the system to behave with this (since multiple system APIs check for CS_VALID and produce failures if it's not set)
-		// They are ugly but needed
-		litehook_hook_function(csops, csops_hook);
-		litehook_hook_function(csops_audittoken, csops_audittoken_hook);
-		if (__builtin_available(iOS 16.0, *)) {
-			litehook_hook_function(necp_match_policy, necp_match_policy_hook);
-			litehook_hook_function(necp_open, necp_open_hook);
-			litehook_hook_function(necp_client_action, necp_client_action_hook);
-			litehook_hook_function(necp_session_open, necp_session_open_hook);
-			litehook_hook_function(necp_session_action, necp_session_action_hook);
+		if (!cn_skip_text_hooks) {
+			// On arm64, writing to executable pages removes CS_VALID from the csflags of the process
+			// These hooks are neccessary to get the system to behave with this (since multiple system APIs check for CS_VALID and produce failures if it's not set)
+			// They are ugly but needed
+			litehook_hook_function(csops, csops_hook);
+			litehook_hook_function(csops_audittoken, csops_audittoken_hook);
+			if (__builtin_available(iOS 16.0, *)) {
+				litehook_hook_function(necp_match_policy, necp_match_policy_hook);
+				litehook_hook_function(necp_open, necp_open_hook);
+				litehook_hook_function(necp_client_action, necp_client_action_hook);
+				litehook_hook_function(necp_session_open, necp_session_open_hook);
+				litehook_hook_function(necp_session_action, necp_session_action_hook);
+			}
 		}
 #endif
 		// Load CoreNext stealth-shim when configured, otherwise honor guard suppression or stock TweakLoader.dylib
-		core_guard_decision_t cn_dec;
-		core_guard_state_t cn_state;
-		memset(&cn_state, 0, sizeof(cn_state));
-		if (eval_corenext_guard(&cn_dec, &cn_state)) {
+		if (cn_use) {
 			unsetenv("DYLD_INSERT_LIBRARIES");
 			unsetenv("DISABLE_TWEAKS");
 			unsetenv("_MSSafeMode");
@@ -758,14 +769,16 @@ __attribute__((constructor)) static void initializer(void)
 					dyld_hook_routine(gActiveAPIs, 12, (void *)&dyld_dladdr_hook, (void **)&dyld_dladdr_orig, 0x3DC1);
 					set_dyld_raws(cn_raw_dyld_count, cn_raw_dyld_name, cn_raw_dyld_hdr, cn_raw_dyld_slide, cn_raw_dladdr);
 				}
-				void *raw_acc = (sym_fn && dyld_this) ? sym_fn(dyld_this, cnHandle, "core_next_raw_hook_access") : dlsym(cnHandle, "core_next_raw_hook_access");
-				void *raw_st = (sym_fn && dyld_this) ? sym_fn(dyld_this, cnHandle, "core_next_raw_hook_stat") : dlsym(cnHandle, "core_next_raw_hook_stat");
-				void *raw_lst = (sym_fn && dyld_this) ? sym_fn(dyld_this, cnHandle, "core_next_raw_hook_lstat") : dlsym(cnHandle, "core_next_raw_hook_lstat");
-				void *raw_rl = (sym_fn && dyld_this) ? sym_fn(dyld_this, cnHandle, "core_next_raw_hook_readlink") : dlsym(cnHandle, "core_next_raw_hook_readlink");
-				if (raw_acc) litehook_hook_function((void *)access, raw_acc);
-				if (raw_st) litehook_hook_function((void *)stat, raw_st);
-				if (raw_lst) litehook_hook_function((void *)lstat, raw_lst);
-				if (raw_rl) litehook_hook_function((void *)readlink, raw_rl);
+				if (!cn_skip_text_hooks) {
+					void *raw_acc = (sym_fn && dyld_this) ? sym_fn(dyld_this, cnHandle, "core_next_raw_hook_access") : dlsym(cnHandle, "core_next_raw_hook_access");
+					void *raw_st = (sym_fn && dyld_this) ? sym_fn(dyld_this, cnHandle, "core_next_raw_hook_stat") : dlsym(cnHandle, "core_next_raw_hook_stat");
+					void *raw_lst = (sym_fn && dyld_this) ? sym_fn(dyld_this, cnHandle, "core_next_raw_hook_lstat") : dlsym(cnHandle, "core_next_raw_hook_lstat");
+					void *raw_rl = (sym_fn && dyld_this) ? sym_fn(dyld_this, cnHandle, "core_next_raw_hook_readlink") : dlsym(cnHandle, "core_next_raw_hook_readlink");
+					if (raw_acc) litehook_hook_function((void *)access, raw_acc);
+					if (raw_st) litehook_hook_function((void *)stat, raw_st);
+					if (raw_lst) litehook_hook_function((void *)lstat, raw_lst);
+					if (raw_rl) litehook_hook_function((void *)readlink, raw_rl);
+				}
 				g_cn_dlsym_stealth = (sym_fn && dyld_this) ? sym_fn(dyld_this, cnHandle, "core_next_dlsym_stealth") : dlsym(cnHandle, "core_next_dlsym_stealth");
 			}
 		}
@@ -787,8 +800,10 @@ __attribute__((constructor)) static void initializer(void)
 		}
 
 #ifndef __arm64e__
-		// Feeable attempt at adding back CS_VALID
-		jbclient_cs_revalidate();
+		if (!cn_skip_text_hooks) {
+			// Feeable attempt at adding back CS_VALID
+			jbclient_cs_revalidate();
+		}
 #endif
 	}
 }

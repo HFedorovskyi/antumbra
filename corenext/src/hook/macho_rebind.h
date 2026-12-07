@@ -495,4 +495,66 @@ static inline uint32_t core_rebind_got_by_addr(const void *mh,
     return applied;
 }
 
+typedef void (*core_rebind_match_log_fn)(uintptr_t slot, uintptr_t resolved_addr, void *ctx);
+
+static inline uint32_t core_rebind_data_stubs_by_addr(const void *mh,
+                                                      core_rebind_addr_lookup_fn lookup_addr,
+                                                      core_rebind_store_fn store,
+                                                      core_rebind_match_log_fn on_match,
+                                                      void *ctx) {
+    if (!mh || !lookup_addr || !store) return 0;
+    core_rebind_image_t img;
+    core_rebind_parse_image(&img, mh);
+    if (!img.nseg) return 0;
+
+    uintptr_t stubs_start = 0, stubs_end = 0;
+    uintptr_t data_start = 0, data_end = 0;
+    for (uint32_t si = 0; si < img.nseg; si++) {
+        const core_segment64_t *seg = img.seg[si];
+        if (strncmp(seg->segname, "__TEXT", 6) == 0) {
+            const core_section64_t *secs = (const core_section64_t *)(seg + 1);
+            for (uint32_t j = 0; j < seg->nsects; j++) {
+                if (strncmp(secs[j].sectname, "__stubs", 7) == 0 && secs[j].size >= 12) {
+                    stubs_start = (uintptr_t)((intptr_t)secs[j].addr + (intptr_t)img.slide);
+                    stubs_end = stubs_start + (uintptr_t)secs[j].size;
+                }
+            }
+        } else if (strcmp(seg->segname, "__DATA") == 0) {
+            data_start = (uintptr_t)((intptr_t)seg->vmaddr + (intptr_t)img.slide);
+            data_end = data_start + (uintptr_t)seg->vmsize;
+        }
+    }
+    if (!stubs_start || !data_start || stubs_end <= stubs_start) return 0;
+
+    uint32_t applied = 0;
+    for (uintptr_t pc = stubs_start; pc + 12 <= stubs_end; pc += 12) {
+        uint32_t w0 = 0, w1 = 0, w2 = 0;
+        memcpy(&w0, (const void *)pc, 4);
+        memcpy(&w1, (const void *)(pc + 4), 4);
+        memcpy(&w2, (const void *)(pc + 8), 4);
+        /* adrp x16, #page; ldr x16, [x16, #imm12*8]; br x16 */
+        if ((w0 & 0x9f00001fU) == 0x90000010U &&
+            (w1 & 0xffc003ffU) == 0xf9400210U &&
+            w2 == 0xd61f0200U) {
+            int64_t immlo = (int64_t)((w0 >> 29) & 3U);
+            int64_t immhi = (int64_t)((w0 >> 5) & 0x7ffffU);
+            int64_t page_off = ((immhi << 2) | immlo) << 12;
+            if (page_off & (1LL << 32)) page_off -= (1LL << 33);
+            uint64_t slot_u = (uint64_t)((int64_t)(pc & ~0xfffULL) + page_off + (int64_t)(((w1 >> 10) & 0xfffU) << 3));
+            if (slot_u >= (uint64_t)data_start && slot_u + sizeof(uintptr_t) <= (uint64_t)data_end) {
+                uintptr_t slot = (uintptr_t)slot_u;
+                uintptr_t cur = *(const uintptr_t *)slot;
+                if (cur < 0x100000000ULL) continue;
+                uintptr_t raw = (uintptr_t)core_strip_u64((uint64_t)cur);
+                void *rep = lookup_addr(raw, ctx);
+                if (rep && store(slot, rep, ctx)) {
+                    if (on_match) on_match(slot, raw, ctx);
+                    applied++;
+                }
+            }
+        }
+    }
+    return applied;
+}
+
 #endif

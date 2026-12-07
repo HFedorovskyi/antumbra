@@ -24,6 +24,25 @@ _core_raw_syscall6:
     ret
 
 /*
+ * long core_raw_syscall8(uint64_t sysno, const uint64_t args[8], uint32_t *out_carry);
+ */
+.private_extern _core_raw_syscall8
+_core_raw_syscall8:
+    mov x16, x0
+    mov x9, x1
+    mov x10, x2
+    ldp x0, x1, [x9, #0]
+    ldp x2, x3, [x9, #16]
+    ldp x4, x5, [x9, #32]
+    ldp x6, x7, [x9, #48]
+    svc #0x80
+    cset w11, hs
+    cbz x10, 1f
+    str w11, [x10]
+1:
+    ret
+
+/*
  * Macro: save full frame (192B), invoke _core_svc_dispatch(frame).
  * Expects \caller_kind:
  *   0 = DSC data-slot entry (entered via blr x17; site = lr - 4)
@@ -50,8 +69,30 @@ _core_raw_syscall6:
 .endif
     str x9,       [sp, #168]   /* frame->site */
     str xzr,      [sp, #176]   /* frame->out_carry = 0 */
+    str x29,      [sp, #184]   /* frame->pad = caller fp for backtrace */
     mov x0, sp
+    sub sp, sp, #32
+    stp x19, x20, [sp, #0]
+    mov x19, x0
+    add x0, sp, #16
+    bl _core_svc_acquire_stack
+    cbz x0, 4f
+    mov x20, sp
+    mov sp, x0
+    mov x0, x19
     bl _core_svc_dispatch
+    mov x19, x0
+    mov sp, x20
+    ldr w0, [sp, #16]
+    bl _core_svc_release_stack
+    mov x0, x19
+    b 5f
+4:
+    mov x0, x19
+    bl _core_svc_dispatch
+5:
+    ldp x19, x20, [sp, #0]
+    add sp, sp, #32
     cbz w0, 2f
 
     /* Handled: apply frame->out_carry to NZCV, return frame->x[0] */

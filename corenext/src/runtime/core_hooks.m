@@ -65,7 +65,55 @@ static uintptr_t g_self_end = 0;
 static uintptr_t g_shim_start = 0;
 static uintptr_t g_shim_end = 0;
 static pthread_mutex_t g_ctl_lock = PTHREAD_MUTEX_INITIALIZER;
-static __thread int g_in_hook = 0;
+static _Atomic uintptr_t g_in_hook_keys[32];
+
+static uintptr_t hook_thread_key(void) {
+#if defined(__aarch64__)
+    uintptr_t t = 0;
+    __asm__ volatile("mrs %0, tpidrro_el0" : "=r"(t));
+    t &= ~(uintptr_t)7;
+    if (t != 0) return t;
+#endif
+    return (uintptr_t)__builtin_frame_address(0) & ~(uintptr_t)0x3fffU;
+}
+
+static bool hook_is_active(void) {
+    uintptr_t key = hook_thread_key();
+    for (size_t i = 0; i < 32; i++) {
+        if (atomic_load_explicit(&g_in_hook_keys[i], memory_order_relaxed) == key) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static int hook_enter(void) {
+    uintptr_t key = hook_thread_key();
+    for (size_t i = 0; i < 32; i++) {
+        uintptr_t expected = 0;
+        if (atomic_compare_exchange_strong_explicit(
+                &g_in_hook_keys[i], &expected, key,
+                memory_order_acquire, memory_order_relaxed)) {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+static void hook_leave(int slot) {
+    if (slot >= 0 && slot < 32) {
+        atomic_store_explicit(&g_in_hook_keys[slot], 0, memory_order_release);
+    }
+}
+
+static void raw_errno_set(int err) {
+#if defined(__aarch64__)
+    uintptr_t t = 0;
+    __asm__ volatile("mrs %0, tpidrro_el0" : "=r"(t));
+    if ((t & ~(uintptr_t)7) == 0) return;
+#endif
+    errno = err;
+}
 
 extern long core_raw_syscall6(uint64_t sysno, uint64_t a0, uint64_t a1,
                               uint64_t a2, uint64_t a3, uint64_t a4,
@@ -79,28 +127,28 @@ extern long core_raw_syscall6(uint64_t sysno, uint64_t a0, uint64_t a1,
 static int raw_access(const char *path, int mode) {
     uint32_t carry = 0;
     long r = core_raw_syscall6(CORE_SYS_access, (uint64_t)(uintptr_t)path, (uint64_t)mode, 0, 0, 0, 0, &carry);
-    if (carry) { errno = (int)r; return -1; }
+    if (carry) { raw_errno_set((int)r); return -1; }
     return (int)r;
 }
 
 static int raw_stat(const char *path, struct stat *st) {
     uint32_t carry = 0;
     long r = core_raw_syscall6(CORE_SYS_stat64, (uint64_t)(uintptr_t)path, (uint64_t)(uintptr_t)st, 0, 0, 0, 0, &carry);
-    if (carry) { errno = (int)r; return -1; }
+    if (carry) { raw_errno_set((int)r); return -1; }
     return (int)r;
 }
 
 static int raw_lstat(const char *path, struct stat *st) {
     uint32_t carry = 0;
     long r = core_raw_syscall6(CORE_SYS_lstat64, (uint64_t)(uintptr_t)path, (uint64_t)(uintptr_t)st, 0, 0, 0, 0, &carry);
-    if (carry) { errno = (int)r; return -1; }
+    if (carry) { raw_errno_set((int)r); return -1; }
     return (int)r;
 }
 
 static ssize_t raw_readlink(const char *path, char *buf, size_t bufsiz) {
     uint32_t carry = 0;
     long r = core_raw_syscall6(CORE_SYS_readlink, (uint64_t)(uintptr_t)path, (uint64_t)(uintptr_t)buf, (uint64_t)bufsiz, 0, 0, 0, &carry);
-    if (carry) { errno = (int)r; return -1; }
+    if (carry) { raw_errno_set((int)r); return -1; }
     return (ssize_t)r;
 }
 
@@ -227,44 +275,37 @@ static void log_event(const char *tag, const char *detail) {
     core_diag_ring_push(g_diag, line);
 }
 
+static bool hook_should_block_path(const char *path, uintptr_t ra) {
+    if (!path || hook_is_active() || !is_caller_external(ra)) return false;
+    int slot = hook_enter();
+    bool blocked = core_path_is_restricted(path);
+    hook_leave(slot);
+    return blocked;
+}
+
 static int hook_access(const char *path, int mode) {
-    if (!g_in_hook && path && is_caller_external((uintptr_t)__builtin_return_address(0))) {
-        g_in_hook++;
-        bool blocked = core_path_is_restricted(path);
-        g_in_hook--;
-        if (blocked) {
-            log_event("BLOCK_ACCESS", path);
-            errno = ENOENT;
-            return -1;
-        }
+    if (hook_should_block_path(path, (uintptr_t)__builtin_return_address(0))) {
+        log_event("BLOCK_ACCESS", path);
+        raw_errno_set(ENOENT);
+        return -1;
     }
     return raw_access(path, mode);
 }
 
 static int hook_stat(const char *path, struct stat *st) {
-    if (!g_in_hook && path && is_caller_external((uintptr_t)__builtin_return_address(0))) {
-        g_in_hook++;
-        bool blocked = core_path_is_restricted(path);
-        g_in_hook--;
-        if (blocked) {
-            log_event("BLOCK_STAT", path);
-            errno = ENOENT;
-            return -1;
-        }
+    if (hook_should_block_path(path, (uintptr_t)__builtin_return_address(0))) {
+        log_event("BLOCK_STAT", path);
+        raw_errno_set(ENOENT);
+        return -1;
     }
     return raw_stat(path, st);
 }
 
 static int hook_lstat(const char *path, struct stat *st) {
-    if (!g_in_hook && path && is_caller_external((uintptr_t)__builtin_return_address(0))) {
-        g_in_hook++;
-        bool blocked = core_path_is_restricted(path);
-        g_in_hook--;
-        if (blocked) {
-            log_event("BLOCK_LSTAT", path);
-            errno = ENOENT;
-            return -1;
-        }
+    if (hook_should_block_path(path, (uintptr_t)__builtin_return_address(0))) {
+        log_event("BLOCK_LSTAT", path);
+        raw_errno_set(ENOENT);
+        return -1;
     }
     return raw_lstat(path, st);
 }
@@ -277,15 +318,10 @@ static int hook_open(const char *path, int oflag, ...) {
         mode = (mode_t)va_arg(ap, int);
         va_end(ap);
     }
-    if (!g_in_hook && path && is_caller_external((uintptr_t)__builtin_return_address(0))) {
-        g_in_hook++;
-        bool blocked = core_path_is_restricted(path);
-        g_in_hook--;
-        if (blocked) {
-            log_event("BLOCK_OPEN", path);
-            errno = ENOENT;
-            return -1;
-        }
+    if (hook_should_block_path(path, (uintptr_t)__builtin_return_address(0))) {
+        log_event("BLOCK_OPEN", path);
+        raw_errno_set(ENOENT);
+        return -1;
     }
     return (oflag & O_CREAT) ? orig_open(path, oflag, mode) : orig_open(path, oflag);
 }
@@ -298,29 +334,19 @@ static int hook_openat(int fd, const char *path, int oflag, ...) {
         mode = (mode_t)va_arg(ap, int);
         va_end(ap);
     }
-    if (!g_in_hook && path && is_caller_external((uintptr_t)__builtin_return_address(0))) {
-        g_in_hook++;
-        bool blocked = core_path_is_restricted(path);
-        g_in_hook--;
-        if (blocked) {
-            log_event("BLOCK_OPENAT", path);
-            errno = ENOENT;
-            return -1;
-        }
+    if (hook_should_block_path(path, (uintptr_t)__builtin_return_address(0))) {
+        log_event("BLOCK_OPENAT", path);
+        raw_errno_set(ENOENT);
+        return -1;
     }
     return (oflag & O_CREAT) ? orig_openat(fd, path, oflag, mode) : orig_openat(fd, path, oflag);
 }
 
 static char *hook_realpath(const char *path, char *resolved) {
-    if (!g_in_hook && path && is_caller_external((uintptr_t)__builtin_return_address(0))) {
-        g_in_hook++;
-        bool blocked = core_path_is_restricted(path);
-        g_in_hook--;
-        if (blocked) {
-            log_event("BLOCK_REALPATH", path);
-            errno = ENOENT;
-            return NULL;
-        }
+    if (hook_should_block_path(path, (uintptr_t)__builtin_return_address(0))) {
+        log_event("BLOCK_REALPATH", path);
+        raw_errno_set(ENOENT);
+        return NULL;
     }
     return orig_realpath(path, resolved);
 }
@@ -621,6 +647,15 @@ static bool should_skip_vm_recurse(uintptr_t rstart, vm_region_recurse_info_t in
     int prot = (info && infoCnt && *infoCnt >= 4) ? (int)((vm_region_submap_info_64_t)info)->protection : -1;
     bool restr = vm_addr_is_restricted(rstart);
     bool opaq = !restr && vm_region_is_opaque_rx(rstart, prot);
+    if (!restr && !opaq && g_prof.adapter_promon &&
+        prot > 0 && (prot & VM_PROT_READ) && (prot & VM_PROT_EXECUTE)) {
+        struct mach_header_64 mh;
+        memcpy(&mh, (const void *)rstart, sizeof(mh));
+        if (mh.magic == MH_MAGIC_64 && mh.filetype == MH_DYLINKER) {
+            log_vm_skip_once("vmrec_dyld", rstart);
+            return true;
+        }
+    }
     if (!restr && !opaq) return false;
     log_vm_skip_once(restr ? r_tag : o_tag, rstart);
     return true;
@@ -632,7 +667,7 @@ static kern_return_t hook_vm_region_64(vm_map_read_t task, vm_address_t *address
                                        mach_port_t *object_name) {
     if (!orig_vm_region_64) return KERN_FAILURE;
     vm_address_t q = address ? *address : 0;
-    bool ext = !g_in_hook && is_caller_external((uintptr_t)__builtin_return_address(0));
+    bool ext = !hook_is_active() && is_caller_external((uintptr_t)__builtin_return_address(0));
     for (;;) {
         kern_return_t kr = orig_vm_region_64(task, address, size, flavor, info, infoCnt, object_name);
         if (kr != KERN_SUCCESS || !ext || !address || !size) return kr;
@@ -653,7 +688,7 @@ static kern_return_t hook_vm_region_recurse_64(vm_map_read_t task, vm_address_t 
                                                vm_region_recurse_info_t info,
                                                mach_msg_type_number_t *infoCnt) {
     if (!orig_vm_region_recurse_64) return KERN_FAILURE;
-    bool ext = !g_in_hook && is_caller_external((uintptr_t)__builtin_return_address(0));
+    bool ext = !hook_is_active() && is_caller_external((uintptr_t)__builtin_return_address(0));
     for (;;) {
         kern_return_t kr = orig_vm_region_recurse_64(task, address, size, nesting_depth, info, infoCnt);
         if (kr != KERN_SUCCESS || !ext || !address || !size) return kr;
@@ -669,7 +704,7 @@ static kern_return_t hook_mach_vm_region(vm_map_read_t task, mach_vm_address_t *
                                          mach_port_t *object_name) {
     if (!orig_mach_vm_region) return KERN_FAILURE;
     mach_vm_address_t q = address ? *address : 0;
-    bool ext = !g_in_hook && is_caller_external((uintptr_t)__builtin_return_address(0));
+    bool ext = !hook_is_active() && is_caller_external((uintptr_t)__builtin_return_address(0));
     for (;;) {
         kern_return_t kr = orig_mach_vm_region(task, address, size, flavor, info, infoCnt, object_name);
         if (kr != KERN_SUCCESS || !ext || !address || !size) return kr;
@@ -690,7 +725,7 @@ static kern_return_t hook_mach_vm_region_recurse(vm_map_read_t task, mach_vm_add
                                                  vm_region_recurse_info_t info,
                                                  mach_msg_type_number_t *infoCnt) {
     if (!orig_mach_vm_region_recurse) return KERN_FAILURE;
-    bool ext = !g_in_hook && is_caller_external((uintptr_t)__builtin_return_address(0));
+    bool ext = !hook_is_active() && is_caller_external((uintptr_t)__builtin_return_address(0));
     for (;;) {
         kern_return_t kr = orig_mach_vm_region_recurse(task, address, size, nesting_depth, info, infoCnt);
         if (kr != KERN_SUCCESS || !ext || !address || !size) return kr;
@@ -824,113 +859,73 @@ static pid_t hook_fork(void) {
 }
 
 static FILE *hook_fopen(const char *path, const char *mode) {
-    if (!g_in_hook && path && is_caller_external((uintptr_t)__builtin_return_address(0))) {
-        g_in_hook++;
-        bool blocked = core_path_is_restricted(path);
-        g_in_hook--;
-        if (blocked) {
-            log_event("BLOCK_FOPEN", path);
-            errno = ENOENT;
-            return NULL;
-        }
+    if (hook_should_block_path(path, (uintptr_t)__builtin_return_address(0))) {
+        log_event("BLOCK_FOPEN", path);
+        raw_errno_set(ENOENT);
+        return NULL;
     }
     return orig_fopen(path, mode);
 }
 
 static void *hook_opendir(const char *path) {
-    if (!g_in_hook && path && is_caller_external((uintptr_t)__builtin_return_address(0))) {
-        g_in_hook++;
-        bool blocked = core_path_is_restricted(path);
-        g_in_hook--;
-        if (blocked) {
-            log_event("BLOCK_OPENDIR", path);
-            errno = ENOENT;
-            return NULL;
-        }
+    if (hook_should_block_path(path, (uintptr_t)__builtin_return_address(0))) {
+        log_event("BLOCK_OPENDIR", path);
+        raw_errno_set(ENOENT);
+        return NULL;
     }
     return orig_opendir ? orig_opendir(path) : NULL;
 }
 
 static void *hook___opendir2(const char *path, int flags) {
-    if (!g_in_hook && path && is_caller_external((uintptr_t)__builtin_return_address(0))) {
-        g_in_hook++;
-        bool blocked = core_path_is_restricted(path);
-        g_in_hook--;
-        if (blocked) {
-            log_event("BLOCK_OPENDIR2", path);
-            errno = ENOENT;
-            return NULL;
-        }
+    if (hook_should_block_path(path, (uintptr_t)__builtin_return_address(0))) {
+        log_event("BLOCK_OPENDIR2", path);
+        raw_errno_set(ENOENT);
+        return NULL;
     }
     return orig___opendir2 ? orig___opendir2(path, flags) : NULL;
 }
 
 static ssize_t hook_readlink(const char *path, char *buf, size_t bufsiz) {
-    if (!g_in_hook && path && is_caller_external((uintptr_t)__builtin_return_address(0))) {
-        g_in_hook++;
-        bool blocked = core_path_is_restricted(path);
-        g_in_hook--;
-        if (blocked) {
-            log_event("BLOCK_READLINK", path);
-            errno = ENOENT;
-            return -1;
-        }
+    if (hook_should_block_path(path, (uintptr_t)__builtin_return_address(0))) {
+        log_event("BLOCK_READLINK", path);
+        raw_errno_set(ENOENT);
+        return -1;
     }
     return raw_readlink(path, buf, bufsiz);
 }
 
 static int hook_faccessat(int dirfd, const char *path, int mode, int flags) {
-    if (!g_in_hook && path && is_caller_external((uintptr_t)__builtin_return_address(0))) {
-        g_in_hook++;
-        bool blocked = core_path_is_restricted(path);
-        g_in_hook--;
-        if (blocked) {
-            log_event("BLOCK_FACCESSAT", path);
-            errno = ENOENT;
-            return -1;
-        }
+    if (hook_should_block_path(path, (uintptr_t)__builtin_return_address(0))) {
+        log_event("BLOCK_FACCESSAT", path);
+        raw_errno_set(ENOENT);
+        return -1;
     }
     return orig_faccessat ? orig_faccessat(dirfd, path, mode, flags) : -1;
 }
 
 static int hook_unmount(const char *dir, int flags) {
-    if (!g_in_hook && dir && is_caller_external((uintptr_t)__builtin_return_address(0))) {
-        g_in_hook++;
-        bool blocked = core_path_is_restricted(dir);
-        g_in_hook--;
-        if (blocked) {
-            log_event("BLOCK_UNMOUNT", dir);
-            errno = ENOENT;
-            return -1;
-        }
+    if (hook_should_block_path(dir, (uintptr_t)__builtin_return_address(0))) {
+        log_event("BLOCK_UNMOUNT", dir);
+        raw_errno_set(ENOENT);
+        return -1;
     }
     return orig_unmount ? orig_unmount(dir, flags) : -1;
 }
 
 static long hook_pathconf(const char *path, int name) {
-    if (!g_in_hook && path && is_caller_external((uintptr_t)__builtin_return_address(0))) {
-        g_in_hook++;
-        bool blocked = core_path_is_restricted(path);
-        g_in_hook--;
-        if (blocked) {
-            log_event("BLOCK_PATHCONF", path);
-            errno = ENOENT;
-            return -1;
-        }
+    if (hook_should_block_path(path, (uintptr_t)__builtin_return_address(0))) {
+        log_event("BLOCK_PATHCONF", path);
+        raw_errno_set(ENOENT);
+        return -1;
     }
     return orig_pathconf ? orig_pathconf(path, name) : -1;
 }
 
 static int hook_utimes(const char *path, const struct timeval *times) {
-    if (!g_in_hook && path && is_caller_external((uintptr_t)__builtin_return_address(0))) {
-        g_in_hook++;
-        bool blocked = core_path_is_restricted(path);
-        g_in_hook--;
-        if (blocked) {
-            log_event("BLOCK_UTIMES", path);
-            errno = ENOENT;
-            return -1;
-        }
+    if (hook_should_block_path(path, (uintptr_t)__builtin_return_address(0))) {
+        log_event("BLOCK_UTIMES", path);
+        raw_errno_set(ENOENT);
+        return -1;
     }
     return orig_utimes ? orig_utimes(path, times) : -1;
 }
@@ -947,10 +942,10 @@ static int hook_syscall(int number, ...) {
     va_end(ap);
 
     bool ext = is_caller_external((uintptr_t)__builtin_return_address(0));
-    if (ext && !g_in_hook) {
+    if (ext && !hook_is_active()) {
         if (number == SYS_fork) {
             log_event("BLOCK_SYSCALL_FORK", "ret=-1");
-            errno = EPERM;
+            raw_errno_set(EPERM);
             return -1;
         }
         if (number == SYS_ptrace && (int)a0 == CORE_PT_DENY_ATTACH) {
@@ -963,24 +958,24 @@ static int hook_syscall(int number, ...) {
             number == SYS_unmount || number == SYS_statfs || number == 345) {
             const char *p = (a0 >= 0x100000000ULL) ? (const char *)(uintptr_t)a0 : NULL;
             if (p) {
-                g_in_hook++;
+                int slot = hook_enter();
                 bool blocked = core_path_is_restricted(p);
-                g_in_hook--;
+                hook_leave(slot);
                 if (blocked) {
                     log_event("BLOCK_SYSCALL_PATH", p);
-                    errno = ENOENT;
+                    raw_errno_set(ENOENT);
                     return -1;
                 }
             }
         } else if (number == SYS_openat || number == 466 /* SYS_faccessat */) {
             const char *p = (a1 >= 0x100000000ULL) ? (const char *)(uintptr_t)a1 : NULL;
             if (p) {
-                g_in_hook++;
+                int slot = hook_enter();
                 bool blocked = core_path_is_restricted(p);
-                g_in_hook--;
+                hook_leave(slot);
                 if (blocked) {
                     log_event("BLOCK_SYSCALL_AT", p);
-                    errno = ENOENT;
+                    raw_errno_set(ENOENT);
                     return -1;
                 }
             }
@@ -1242,19 +1237,20 @@ static mach_msg_return_t hook_mach_msg(mach_msg_header_t *msg, mach_msg_option_t
                                        mach_msg_size_t send_size, mach_msg_size_t rcv_size,
                                        mach_port_name_t rcv_name, mach_msg_timeout_t timeout,
                                        mach_port_name_t notify) {
-    static _Thread_local bool c_jb_magic_pending = false;
+    static _Atomic uintptr_t c_jb_pending_key = 0;
     if (msg && (option & MACH_SEND_MSG) && send_size >= sizeof(mach_msg_header_t) + 16U) {
         const uint64_t *body = (const uint64_t *)((const uint8_t *)msg + sizeof(mach_msg_header_t));
         if (body[0] == CORE_JBSERVER_MAGIC) {
-            c_jb_magic_pending = true;
+            atomic_store_explicit(&c_jb_pending_key, hook_thread_key(), memory_order_release);
             log_event("BLOCK_MACH_JBPROBE", "send");
             if (!(option & MACH_RCV_MSG)) {
                 return MACH_MSG_SUCCESS;
             }
         }
     }
-    if (msg && (option & MACH_RCV_MSG) && c_jb_magic_pending) {
-        c_jb_magic_pending = false;
+    if (msg && (option & MACH_RCV_MSG) &&
+        atomic_load_explicit(&c_jb_pending_key, memory_order_acquire) == hook_thread_key()) {
+        atomic_store_explicit(&c_jb_pending_key, 0, memory_order_release);
         if (rcv_size >= sizeof(mach_msg_header_t) + 24U) {
             msg->msgh_bits = 0;
             msg->msgh_size = sizeof(mach_msg_header_t) + 24U;
@@ -1480,6 +1476,7 @@ void core_dyld_sync_all_image_infos(void) {
     /* Rebuild only when dyld has not already pointed to our filtered array. */
     if (ai->infoArray != g_filt_infos[0] && ai->infoArray != g_filt_infos[1]) {
         uint32_t raw_cnt = ai->infoArrayCount;
+        uint64_t raw_ci = (ai->version >= 16) ? (uint64_t)ai->compact_dyld_image_info_addr : 0;
         if (raw_cnt <= CORE_DYLD_MAX_INFOS) {
             int next_idx = 1 - g_filt_buf_idx;
             const struct dyld_image_info *src = ai->infoArray;
@@ -1559,6 +1556,18 @@ void core_dyld_sync_all_image_infos(void) {
                     ai->compact_dyld_image_info_size = 0;
                 }
                 vm_protect(mach_task_self(), page, (vm_size_t)psz, FALSE, restore_prot);
+                {
+                    char msg[160];
+                    snprintf(msg, sizeof(msg), "ai=%p dyld=%p ci=%#llx raw=%u kept=%u nh=%zu mir=%p arr=%p",
+                             (void *)ai, (void *)ai->dyldImageLoadAddress,
+                             (unsigned long long)raw_ci, raw_cnt, kept, n_hidden,
+                             (void *)g_dyld_mirror, (void *)ai->infoArray);
+                    log_event("DYLD_SYNC_OK", msg);
+                }
+            } else {
+                char msg[96];
+                snprintf(msg, sizeof(msg), "ai=%p arr=%p mir=%p", (void *)ai, (void *)ai->infoArray, (void *)g_dyld_mirror);
+                log_event("DYLD_SYNC_RO", msg);
             }
             if (g_vmg) core_vm_guard_leave_internal(g_vmg);
         }
@@ -1640,10 +1649,10 @@ static int hook___mac_syscall(const char *policy, int call, void *arg) {
 }
 
 static int hook_connect(int socket, const struct sockaddr *address, socklen_t address_len) {
-    if (!g_in_hook && address && is_caller_external((uintptr_t)__builtin_return_address(0)) &&
+    if (!hook_is_active() && address && is_caller_external((uintptr_t)__builtin_return_address(0)) &&
         core_sockaddr_is_restricted_probe(address, (uint32_t)address_len)) {
         log_event("BLOCK_CONNECT", "27042");
-        errno = ECONNREFUSED;
+        raw_errno_set(ECONNREFUSED);
         return -1;
     }
     return orig_connect ? orig_connect(socket, address, address_len) : -1;
@@ -1805,11 +1814,19 @@ static void *hook_dlsym(void *handle, const char *symbol) {
         Dl_info cdi;
         if (orig_dladdr && orig_dladdr((const void *)caller, &cdi) && cdi.dli_fname &&
             (strstr(cdi.dli_fname, ".app/") != NULL || strstr(cdi.dli_fname, ".framework/") != NULL)) {
-            log_event("DLSYM_APP", symbol);
+            char msg[128];
+            uintptr_t off = caller - (uintptr_t)cdi.dli_fbase;
+            snprintf(msg, sizeof(msg), "%s +%#lx", symbol, (unsigned long)off);
+            log_event("DLSYM_APP", msg);
+            core_next_flush_diag_now();
+        } else {
+            char msg[128];
+            snprintf(msg, sizeof(msg), "%s @%p", symbol, (const void *)caller);
+            log_event("DLSYM_RAW", msg);
             core_next_flush_diag_now();
         }
     }
-    if (g_ps) {
+    if (g_ps && !g_prof.adapter_promon) {
         const core_stealth_sym_t *st = core_pointer_stealth_lookup_name(g_ps, symbol);
         if (st) return (void *)st->hook_addr;
     }
@@ -2111,17 +2128,80 @@ static bool store_got_slot(uintptr_t slot, void *replacement, void *ctx) {
     return wrote;
 }
 
+#define CORE_MAX_DATA_STUB_IMGS 16
+static const void *g_data_stub_mhs[CORE_MAX_DATA_STUB_IMGS];
+static _Atomic size_t g_data_stub_mh_cnt = 0;
+
+static void on_data_stub_match(uintptr_t slot, uintptr_t resolved_addr, void *ctx) {
+    (void)slot;
+    (void)ctx;
+    static _Atomic int s_ds_log = 0;
+    if (atomic_fetch_add(&s_ds_log, 1) < 25) {
+        Dl_info di;
+        memset(&di, 0, sizeof(di));
+        const char *sn = (orig_dladdr && orig_dladdr((const void *)resolved_addr, &di) && di.dli_sname)
+                             ? di.dli_sname
+                             : "?";
+        log_event("PROMON_DATA_STUB", sn);
+    }
+}
+
+static bool store_data_slot(uintptr_t slot, void *replacement, void *ctx) {
+    (void)ctx;
+    void **cell = (void **)slot;
+    if (*cell == replacement) return false;
+    vm_region_basic_info_data_64_t rinfo;
+    mach_msg_type_number_t rcnt = VM_REGION_BASIC_INFO_COUNT_64;
+    vm_address_t rbase = (vm_address_t)(slot & ~(uintptr_t)0x3fffULL);
+    vm_size_t rsz = 0;
+    mach_port_t obj = MACH_PORT_NULL;
+    if ((orig_vm_region_64 ? orig_vm_region_64 : vm_region_64)(
+            mach_task_self(), &rbase, &rsz, VM_REGION_BASIC_INFO_64,
+            (vm_region_info_t)&rinfo, &rcnt, &obj) == KERN_SUCCESS) {
+        if (obj != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), obj);
+        if (rinfo.protection & VM_PROT_WRITE) {
+            *cell = replacement;
+            return true;
+        }
+    }
+    return store_got_slot(slot, replacement, ctx);
+}
+
+size_t core_hooks_rebind_data_stubs(void) {
+    size_t cnt = atomic_load_explicit(&g_data_stub_mh_cnt, memory_order_acquire);
+    if (cnt > CORE_MAX_DATA_STUB_IMGS) cnt = CORE_MAX_DATA_STUB_IMGS;
+    size_t total = 0;
+    for (size_t i = 0; i < cnt; i++) {
+        const void *mh = g_data_stub_mhs[i];
+        if (mh) {
+            total += core_rebind_data_stubs_by_addr(mh, lookup_addr_rebind, store_data_slot, on_data_stub_match, NULL);
+        }
+    }
+    if (total > 0) {
+        char msg[48];
+        snprintf(msg, sizeof(msg), "count=%zu", total);
+        log_event("PROMON_DATA_REBOUND", msg);
+    }
+    return total;
+}
+
 size_t core_hooks_bind_image(const void *mh, const char *path) {
     if (!mh || (uintptr_t)mh == g_self_start) return 0;
-    const struct mach_header_64 *mh64 = (const struct mach_header_64 *)mh;
+    {
+        size_t cur = atomic_load_explicit(&g_data_stub_mh_cnt, memory_order_acquire);
+        bool exists = false;
+        for (size_t k = 0; k < cur && k < CORE_MAX_DATA_STUB_IMGS; k++) {
+            if (g_data_stub_mhs[k] == mh) { exists = true; break; }
+        }
+        if (!exists && cur < CORE_MAX_DATA_STUB_IMGS) {
+            g_data_stub_mhs[cur] = mh;
+            atomic_store_explicit(&g_data_stub_mh_cnt, cur + 1, memory_order_release);
+        }
+    }
     uint32_t bound = core_rebind_image(mh, lookup_rebind, store_got_slot, NULL);
     uint32_t got_bound = 0;
-    bool skip_got = (raw_access("/tmp/cn_skip_got_addr", F_OK) == 0);
-    bool main_only = (raw_access("/tmp/cn_got_main_only", F_OK) == 0);
-    bool skip_main = (raw_access("/tmp/cn_got_skip_main", F_OK) == 0);
-    if (!skip_got && bound == 0 &&
-        (!main_only || mh64->filetype == MH_EXECUTE) &&
-        (!skip_main || mh64->filetype != MH_EXECUTE)) {
+    bool is_promon_img = core_svc_is_promon_image(mh);
+    if ((!g_prof.adapter_promon || !is_promon_img) && bound == 0) {
         got_bound = core_rebind_got_by_addr(mh, lookup_addr_rebind, store_got_slot, NULL);
     }
     uint32_t total = bound + got_bound;
@@ -2137,17 +2217,7 @@ __attribute__((visibility("default")))
 void *core_next_dlsym_stealth(const char *symbol, const void *caller) {
     if (!symbol || !g_ps || !g_prof.dlsym_stealth) return NULL;
     if (caller && !is_caller_external((uintptr_t)caller)) return NULL;
-    if (caller && raw_access("/tmp/cn_trace_dlsym", F_OK) == 0 && orig_dladdr) {
-        Dl_info cdi;
-        if (orig_dladdr(caller, &cdi) && cdi.dli_fname &&
-            (strstr(cdi.dli_fname, ".app/") != NULL || strstr(cdi.dli_fname, ".framework/") != NULL) &&
-            strncmp(symbol, "CMPhoto", 7) != 0 && strncmp(symbol, "kCMPhoto", 8) != 0 &&
-            strncmp(symbol, "kCA", 3) != 0 && strncmp(symbol, "ColorSync", 9) != 0 &&
-            strncmp(symbol, "kColorSync", 10) != 0) {
-            log_event("DLSYM_APP", symbol);
-            core_next_flush_diag_now();
-        }
-    }
+    if (g_prof.adapter_promon) return NULL;
     const core_stealth_sym_t *st = core_pointer_stealth_lookup_name(g_ps, symbol);
     return st ? (void *)st->hook_addr : NULL;
 }
@@ -2204,60 +2274,40 @@ int core_next_dladdr_post(const void *addr, void *info_ptr, int raw_ret) {
 
 __attribute__((visibility("default")))
 int core_next_raw_hook_access(const char *path, int mode) {
-    if (!g_in_hook && path && is_caller_external((uintptr_t)__builtin_return_address(0))) {
-        g_in_hook++;
-        bool blocked = core_path_is_restricted(path);
-        g_in_hook--;
-        if (blocked) {
-            log_event("BLOCK_ACCESS", path);
-            errno = ENOENT;
-            return -1;
-        }
+    if (hook_should_block_path(path, (uintptr_t)__builtin_return_address(0))) {
+        log_event("BLOCK_ACCESS", path);
+        raw_errno_set(ENOENT);
+        return -1;
     }
     return raw_access(path, mode);
 }
 
 __attribute__((visibility("default")))
 int core_next_raw_hook_stat(const char *path, struct stat *st) {
-    if (!g_in_hook && path && is_caller_external((uintptr_t)__builtin_return_address(0))) {
-        g_in_hook++;
-        bool blocked = core_path_is_restricted(path);
-        g_in_hook--;
-        if (blocked) {
-            log_event("BLOCK_STAT", path);
-            errno = ENOENT;
-            return -1;
-        }
+    if (hook_should_block_path(path, (uintptr_t)__builtin_return_address(0))) {
+        log_event("BLOCK_STAT", path);
+        raw_errno_set(ENOENT);
+        return -1;
     }
     return raw_stat(path, st);
 }
 
 __attribute__((visibility("default")))
 int core_next_raw_hook_lstat(const char *path, struct stat *st) {
-    if (!g_in_hook && path && is_caller_external((uintptr_t)__builtin_return_address(0))) {
-        g_in_hook++;
-        bool blocked = core_path_is_restricted(path);
-        g_in_hook--;
-        if (blocked) {
-            log_event("BLOCK_LSTAT", path);
-            errno = ENOENT;
-            return -1;
-        }
+    if (hook_should_block_path(path, (uintptr_t)__builtin_return_address(0))) {
+        log_event("BLOCK_LSTAT", path);
+        raw_errno_set(ENOENT);
+        return -1;
     }
     return raw_lstat(path, st);
 }
 
 __attribute__((visibility("default")))
 ssize_t core_next_raw_hook_readlink(const char *path, char *buf, size_t bufsiz) {
-    if (!g_in_hook && path && is_caller_external((uintptr_t)__builtin_return_address(0))) {
-        g_in_hook++;
-        bool blocked = core_path_is_restricted(path);
-        g_in_hook--;
-        if (blocked) {
-            log_event("BLOCK_READLINK", path);
-            errno = ENOENT;
-            return -1;
-        }
+    if (hook_should_block_path(path, (uintptr_t)__builtin_return_address(0))) {
+        log_event("BLOCK_READLINK", path);
+        raw_errno_set(ENOENT);
+        return -1;
     }
     return raw_readlink(path, buf, bufsiz);
 }

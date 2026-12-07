@@ -17,6 +17,7 @@ void core_hooks_init(const core_profile_t *profile,
                      const void *self_mh);
 
 size_t core_hooks_bind_image(const void *mh, const char *path);
+size_t core_hooks_rebind_data_stubs(void);
 void core_dyld_sync_all_image_infos(void);
 
 void *core_next_dlsym_stealth(const char *symbol, const void *caller);

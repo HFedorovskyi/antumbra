@@ -75,8 +75,20 @@ bool core_objc_is_hidden_image_path(const char *path) {
 
 bool core_objc_is_hidden_class(Class cls) {
     if (!cls) return false;
+    enum { OBJC_CLS_CACHE_SZ = 512 };
+    static _Atomic uintptr_t s_cls_cache[OBJC_CLS_CACHE_SZ];
+    uintptr_t k = (uintptr_t)cls & ~(uintptr_t)3ULL;
+    size_t idx = ((k >> 4) ^ (k >> 13)) & (OBJC_CLS_CACHE_SZ - 1U);
+    uintptr_t entry = atomic_load_explicit(&s_cls_cache[idx], memory_order_relaxed);
+    if ((entry & ~(uintptr_t)3ULL) == k && (entry & 3ULL) != 0) {
+        return (entry & 3ULL) == 2ULL;
+    }
     const char *img = class_getImageName(cls);
-    return img ? core_objc_is_hidden_image_path(img) : false;
+    bool hid = img ? core_objc_is_hidden_image_path(img) : false;
+    if (img != NULL) {
+        atomic_store_explicit(&s_cls_cache[idx], k | (hid ? 2ULL : 1ULL), memory_order_relaxed);
+    }
+    return hid;
 }
 
 const void *core_objc_lookup_orig_imp(const void *hook_addr) {

@@ -197,8 +197,9 @@ bool core_path_is_hidden_image(const char *path) {
            strstr(path, "Antumbra") != NULL;
 }
 
-static bool is_restricted_frida_port(uint16_t port_host) {
-    return port_host == 27042 || port_host == 27043;
+static bool is_restricted_probe_port(uint16_t port_host) {
+    return port_host == 22 || port_host == 44 || port_host == 2222 ||
+           port_host == 27042 || port_host == 27043;
 }
 
 bool core_sockaddr_is_restricted_probe(const void *addr, uint32_t addrlen) {
@@ -207,14 +208,14 @@ bool core_sockaddr_is_restricted_probe(const void *addr, uint32_t addrlen) {
     if (sa->sa_family == AF_INET) {
         struct sockaddr_in sin;
         memcpy(&sin, addr, sizeof(sin));
-        if (!is_restricted_frida_port(ntohs(sin.sin_port))) return false;
+        if (!is_restricted_probe_port(ntohs(sin.sin_port))) return false;
         uint32_t ip = ntohl(sin.sin_addr.s_addr);
         return ((ip >> 24) == 127U) || (ip == 0U);
     }
     if (sa->sa_family == AF_INET6 && addrlen >= sizeof(struct sockaddr_in6)) {
         struct sockaddr_in6 sin6;
         memcpy(&sin6, addr, sizeof(sin6));
-        if (!is_restricted_frida_port(ntohs(sin6.sin6_port))) return false;
+        if (!is_restricted_probe_port(ntohs(sin6.sin6_port))) return false;
         const uint8_t *b = sin6.sin6_addr.s6_addr;
         static const uint8_t zeros15[15] = {0};
         if (memcmp(b, zeros15, 15) == 0 && (b[15] == 0 || b[15] == 1)) {
@@ -269,4 +270,73 @@ void core_scrub_proc_info(int pid, int self_pid, int flavor, void *buf, int len)
         scrub_bounded_path(buf, len, 0x98U, false);
         scrub_bounded_path(buf, len, 0x530U, false);
     }
+}
+
+bool core_scrub_exc_ports_reply(uint32_t *mw, uint32_t ozp) {
+    if (!mw || ozp == 0U) return false;
+    if ((mw[0] & 0x80000000U) == 0U) return false;
+    uint32_t sz = mw[1];
+    uint32_t desc_cnt = mw[6];
+    if (desc_cnt == 0U || desc_cnt > 32U) return false;
+    size_t cnt_idx = 7U + (size_t)desc_cnt * 3U + 2U;
+    if ((cnt_idx + 1U) * 4U > sz) return false;
+    uint32_t cnt = mw[cnt_idx];
+    if (cnt == 0U || cnt > desc_cnt) return false;
+    if ((cnt_idx + 1U + 3U * (size_t)cnt) * 4U > sz) return false;
+
+    uint32_t *masks = &mw[cnt_idx + 1U];
+    uint32_t *behaviors = &mw[cnt_idx + 1U + cnt];
+    uint32_t *flavors = &mw[cnt_idx + 1U + 2U * cnt];
+
+    bool stripped = false;
+    for (uint32_t i = 0; i < cnt; i++) {
+        if (mw[7U + i * 3U] == ozp) {
+            mw[7U + i * 3U] = 0U;
+            behaviors[i] = 0U;
+            flavors[i] = 0U;
+            stripped = true;
+        }
+    }
+    if (!stripped) return false;
+
+    uint32_t new_desc[32][3];
+    uint32_t new_masks[32];
+    uint32_t new_behaviors[32];
+    uint32_t new_flavors[32];
+    uint32_t out_n = 0;
+    int32_t null_idx = -1;
+    for (uint32_t i = 0; i < cnt; i++) {
+        uint32_t h = mw[7U + i * 3U];
+        uint32_t b = behaviors[i];
+        uint32_t f = flavors[i];
+        uint32_t m = masks[i];
+        if (h == 0U && b == 0U && f == 0U) {
+            if (null_idx >= 0) {
+                new_masks[null_idx] |= m;
+                continue;
+            }
+            null_idx = (int32_t)out_n;
+        }
+        new_desc[out_n][0] = h;
+        new_desc[out_n][1] = mw[7U + i * 3U + 1U];
+        new_desc[out_n][2] = mw[7U + i * 3U + 2U];
+        new_masks[out_n] = m;
+        new_behaviors[out_n] = b;
+        new_flavors[out_n] = f;
+        out_n++;
+    }
+
+    for (uint32_t i = 0; i < desc_cnt; i++) {
+        mw[7U + i * 3U] = (i < out_n) ? new_desc[i][0] : 0U;
+        mw[7U + i * 3U + 1U] = (i < out_n) ? new_desc[i][1] : 0U;
+        mw[7U + i * 3U + 2U] = (i < out_n) ? new_desc[i][2] : 0x110000U;
+    }
+    mw[cnt_idx] = out_n;
+    for (uint32_t i = 0; i < out_n; i++) {
+        mw[cnt_idx + 1U + i] = new_masks[i];
+        mw[cnt_idx + 1U + out_n + i] = new_behaviors[i];
+        mw[cnt_idx + 1U + 2U * out_n + i] = new_flavors[i];
+    }
+    mw[1] = (uint32_t)((cnt_idx + 1U + 3U * (size_t)out_n) * 4U);
+    return true;
 }

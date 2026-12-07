@@ -468,6 +468,14 @@ static void test_sockaddr_and_proc_info_scrub(void) {
     sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     assert(core_sockaddr_is_restricted_probe(&sin, sizeof(sin)));
 
+    sin.sin_port = htons(22);
+    assert(core_sockaddr_is_restricted_probe(&sin, sizeof(sin)));
+    sin.sin_port = htons(44);
+    assert(core_sockaddr_is_restricted_probe(&sin, sizeof(sin)));
+    sin.sin_port = htons(2222);
+    assert(core_sockaddr_is_restricted_probe(&sin, sizeof(sin)));
+
+    sin.sin_port = htons(27042);
     sin.sin_addr.s_addr = htonl(INADDR_ANY);
     assert(core_sockaddr_is_restricted_probe(&sin, sizeof(sin)));
 
@@ -509,6 +517,30 @@ static void test_sockaddr_and_proc_info_scrub(void) {
     strcpy((char *)(reg + 0xf8), "/private/preboot/9B48/dopamine-ktpz2o/procursus/basebin/systemhook.dylib");
     core_scrub_proc_info(0, 123, 8, reg, sizeof(reg));
     assert(reg[0xf8] == '\0');
+
+    uint32_t m3414[120];
+    memset(m3414, 0, sizeof(m3414));
+    m3414[0] = 0x80001200U;
+    m3414[1] = 448U;
+    m3414[6] = 32U;
+    for (uint32_t i = 0; i < 32U; i++) {
+        m3414[7U + i * 3U + 2U] = 0x110000U;
+    }
+    m3414[7] = 0x1907U;
+    m3414[105] = 2U;
+    m3414[106] = 0x004eU;
+    m3414[107] = 0x1bb0U;
+    m3414[108] = 0x80000003U;
+    m3414[109] = 0U;
+    m3414[110] = 6U;
+    m3414[111] = 0U;
+    assert(core_scrub_exc_ports_reply(m3414, 0x1907U));
+    assert(m3414[1] == 436U);
+    assert(m3414[7] == 0U);
+    assert(m3414[105] == 1U);
+    assert(m3414[106] == 0x1bfeU);
+    assert(m3414[107] == 0U);
+    assert(m3414[108] == 0U);
 
     strcpy((char *)(reg + 0xf8), "/System/Library/Frameworks/UIKit.framework/UIKit");
     core_scrub_proc_info(0, 123, 8, reg, sizeof(reg));

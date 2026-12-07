@@ -1,4 +1,4 @@
-VERSION := 5.1.1
+VERSION := 5.1.2
 
 .PHONY: all test corenext shim prefs deb clean
 
