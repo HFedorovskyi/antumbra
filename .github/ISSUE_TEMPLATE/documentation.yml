@@ -1,0 +1,28 @@
+name: Documentation · Документация
+description: Report a typo, translation error or broken link. Сообщить об опечатке, ошибке перевода или неработающей ссылке.
+title: "[Docs] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Write in English or Russian. This report is public. Please omit personal data and logs.
+
+        Пиши по-русски или по-английски. Сообщение будет видно всем. Не прикладывай личные данные и журналы ошибок.
+  - type: input
+    id: location
+    attributes:
+      label: Page and section / Страница и раздел
+      placeholder: README.ru.md — Частые вопросы
+    validations:
+      required: true
+  - type: textarea
+    id: issue
+    attributes:
+      label: What needs fixing? / Что нужно исправить?
+      description: Quote the phrase or paste the broken link. Приведи фразу или вставь неработающую ссылку.
+    validations:
+      required: true
+  - type: textarea
+    id: suggestion
+    attributes:
+      label: Suggested correction / Твой вариант исправления
