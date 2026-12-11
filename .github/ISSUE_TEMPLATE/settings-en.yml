@@ -1,0 +1,43 @@
+name: Settings issue
+description: Report a crash, lost scroll position, search problem or unexpected screen in Settings.
+title: "[Settings] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This report will be public. Omit app names and personal information.
+        Please leave out full diagnostic reports and unedited screenshots.
+  - type: input
+    id: environment
+    attributes:
+      label: Device and versions
+      placeholder: iPhone model, iOS version, Antumbra version
+    validations:
+      required: true
+  - type: dropdown
+    id: symptom
+    attributes:
+      label: What happened?
+      options:
+        - Settings closed
+        - The list jumped or stopped scrolling
+        - The search changed or cleared
+        - An unexpected screen or menu appeared
+        - Other interface issue
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Which screen did you start on? Was the keyboard open? Did you tap Back or swipe?
+      placeholder: Describe one action per line.
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: Expected and actual results
+      description: Describe what you expected, what you saw and how often it happened.
+    validations:
+      required: true
