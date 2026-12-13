@@ -9,6 +9,7 @@
 </p>
 
 <p align="center">
+  <a href="https://hfedorovskyi.github.io/antumbra/">Sileo / Zebra Repo</a> &nbsp; · &nbsp;
   <a href="https://github.com/HFedorovskyi/antumbra/releases">Releases</a> &nbsp; · &nbsp;
   <a href="https://github.com/HFedorovskyi/antumbra/issues">Issues</a> &nbsp; · &nbsp;
   <a href="#credits">Credits</a>
