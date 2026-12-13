@@ -12,12 +12,16 @@ concurrency:
 jobs:
   rootless:
     name: rootless-deb
-    runs-on: macos-15-intel
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v5
 
       - name: Install packaging dependencies
-        run: brew install dpkg ldid
+        run: |
+          if ! command -v dpkg-deb >/dev/null 2>&1 || ! command -v ldid >/dev/null 2>&1; then
+            brew unlink openssl@1.1 >/dev/null 2>&1 || true
+            brew install dpkg ldid || { brew link --overwrite openssl@3 >/dev/null 2>&1 || true; brew install dpkg ldid; }
+          fi
 
       - name: Build CoreNext, systemhook Stealth-Shim, and .deb
         run: make deb
