@@ -5,6 +5,7 @@
 #   @hardened:path  -> Pin Hardened stealth (SVC + DSC slots + HW-BP + adapters)
 #   !path / @off:path -> Exclude from CoreNext (stock TweakLoader policy applies)
 /var/containers/Bundle/Application/
+@hardened:/S-pushTAN.app/
 !/PlugIns/
 !/Fool.app/
 !/BankingWhiteLabel.app/

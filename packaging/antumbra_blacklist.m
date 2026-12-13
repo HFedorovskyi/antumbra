@@ -87,6 +87,7 @@ int main(int argc, const char *argv[]) {
         NSMutableArray<NSString *> *syncBundles = [NSMutableArray arrayWithObjects:
             NSSTR("com.rstgames.durak"),
             NSSTR("de.starfinanz.Finanzstatus"),
+            NSSTR("com.revolut.revolut"),
             nil];
         NSMutableArray<NSString *> *removeBundles = [NSMutableArray array];
         BOOL listOnly = NO;

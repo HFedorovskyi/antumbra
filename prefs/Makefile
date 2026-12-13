@@ -37,7 +37,7 @@ $(BUNDLE_DIR)/AntumbraPrefs: $(SRCS) | $(BUNDLE_DIR)
 		-isysroot "$(IOS_SDK)" \
 		-O2 -Wall -Wextra -Werror -fobjc-arc \
 		-Isrc -I../corenext/include \
-		-bundle -framework Foundation -framework UIKit -lobjc \
+		-bundle -framework Foundation -framework UIKit -framework QuartzCore -framework CoreGraphics -lobjc \
 		-o $@ \
 		$(SRCS)
 	$(IOS_LDID) -S $@

@@ -138,6 +138,32 @@ bool core_svc_find_mov_x16_x3_svc80(const uint8_t *code_buf, size_t code_size,
     return false;
 }
 
+size_t core_svc_select_licel_cluster(const uint8_t *code_buf, size_t code_size,
+                                     const core_svc_hit_t *hits, size_t hit_count,
+                                     size_t *out_offsets, size_t max_out) {
+    if (!code_buf || code_size < 8 || !hits || hit_count == 0 || !out_offsets || max_out == 0) {
+        return 0;
+    }
+    size_t cset_offs[64];
+    size_t cn = 0;
+    for (size_t i = 0; i < hit_count && cn < 64; i++) {
+        if (hits[i].is_svc_0 && hits[i].offset + 8 <= code_size) {
+            uint32_t nxt = read_u32_le(code_buf + hits[i].offset + 4);
+            if (nxt == 0x1a9f37e8U) { /* cset w8, hs */
+                cset_offs[cn++] = hits[i].offset;
+            }
+        }
+    }
+    if (cn < 5 || (cset_offs[cn - 1] - cset_offs[cn - 2]) <= 0x10000ULL) {
+        return 0;
+    }
+    size_t written = 0;
+    for (size_t k = cn - 5; k < cn - 1 && written < max_out; k++) {
+        out_offsets[written++] = cset_offs[k];
+    }
+    return written;
+}
+
 bool core_macho_is_encrypted(const void *mh) {
     if (!mh) return false;
     const uint8_t *base = (const uint8_t *)mh;

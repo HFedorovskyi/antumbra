@@ -34,6 +34,7 @@ fi
 
 add_trustcache "$BASEBIN/CoreNext.dylib"
 add_trustcache "$BASEBIN/antumbra-blacklist"
+add_trustcache "$BASEBIN/antumbra-lated"
 JBROOT_DIR=$(dirname "$BASEBIN")
 add_trustcache "$JBROOT_DIR/Library/PreferenceBundles/AntumbraPrefs.bundle/AntumbraPrefs"
 
@@ -52,6 +53,22 @@ fi
 if [ ! -f "$BASEBIN/corenext_targets.txt" ] && [ -f "$BASEBIN/antumbra_targets.default.txt" ]; then
     cp -p "$BASEBIN/antumbra_targets.default.txt" "$BASEBIN/corenext_targets.txt"
     chmod 644 "$BASEBIN/corenext_targets.txt"
+elif [ -f "$BASEBIN/corenext_targets.txt" ] && ! grep -q '/S-pushTAN.app/' "$BASEBIN/corenext_targets.txt" 2>/dev/null; then
+    printf '\n@hardened:/S-pushTAN.app/\n' >> "$BASEBIN/corenext_targets.txt"
+fi
+
+LATED_PLIST="$JBROOT_DIR/Library/LaunchDaemons/com.antumbra.lated.plist"
+if [ -f "$LATED_PLIST" ]; then
+    LCTL=""
+    if [ -x "$JBROOT_DIR/usr/bin/launchctl" ]; then
+        LCTL="$JBROOT_DIR/usr/bin/launchctl"
+    elif command -v launchctl >/dev/null 2>&1; then
+        LCTL="launchctl"
+    fi
+    if [ -n "$LCTL" ]; then
+        "$LCTL" unload "$LATED_PLIST" >/dev/null 2>&1 || true
+        "$LCTL" load -w "$LATED_PLIST" >/dev/null 2>&1 || "$LCTL" bootstrap system "$LATED_PLIST" >/dev/null 2>&1 || true
+    fi
 fi
 
 exit 0

@@ -2,6 +2,7 @@
 #include <assert.h>
 #include <netinet/in.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 
@@ -129,6 +130,27 @@ static void test_slot_redirector(void) {
     assert(slots_buf[1] == my_disp);
     core_rollback_data_slot_redirect(&rec);
     assert(slots_buf[1] == gadget);
+
+    /* Synthetic ios_runtime code buffer: 5 cluster svc#0+cset sites + 1 far trailing site */
+    size_t syn_len = 0x30000;
+    uint8_t *syn = (uint8_t *)calloc(1, syn_len);
+    assert(syn != NULL);
+    size_t syn_offs[6] = { 0x1000, 0x1800, 0x2000, 0x2600, 0x2900, 0x28000 };
+    for (size_t i = 0; i < 6; i++) {
+        uint32_t s_insn = CORE_ARM64_SVC_0;
+        uint32_t c_insn = 0x1a9f37e8U;
+        memcpy(syn + syn_offs[i], &s_insn, 4);
+        memcpy(syn + syn_offs[i] + 4, &c_insn, 4);
+    }
+    core_svc_hit_t syn_hits[16];
+    size_t syn_n = core_scan_svc_instructions(syn, syn_len, syn_hits, 16);
+    assert(syn_n == 6);
+    size_t picked[6] = {0};
+    size_t np = core_svc_select_licel_cluster(syn, syn_len, syn_hits, syn_n, picked, 4);
+    assert(np == 4);
+    assert(picked[0] == syn_offs[1] && picked[1] == syn_offs[2] &&
+           picked[2] == syn_offs[3] && picked[3] == syn_offs[4]);
+    free(syn);
 }
 
 static void test_pointer_stealth_and_diag_ring(void) {
@@ -410,6 +432,17 @@ static void test_crash_guard_and_profiles(void) {
     assert(!d_blk.use_corenext && parsed.blocked == 1);
     core_guard_decision_t d_rst = core_guard_evaluate_launch_ex(&parsed, CORE_RULE_STANDARD, 42, 1410, 112);
     assert(d_rst.use_corenext && parsed.blocked == 0 && parsed.strikes == 0 && parsed.reset_epoch == 42);
+
+    /* Pinning @hardened:/S-pushTAN.app/ overrides auto fallback and unblocks prior auto block */
+    const char *defs_sp = "/var/containers/Bundle/Application/\n@hardened:/S-pushTAN.app/\n!/PlugIns/\n";
+    const char *app_sp = "/private/var/containers/Bundle/Application/UUID/S-pushTAN.app/S-pushTAN";
+    core_rule_eval_t esp = core_target_rule_eval_layers(defs_sp, "@default:hardened\n", app_sp);
+    assert(esp.mode == CORE_RULE_HARDENED);
+    parsed.last_rule = CORE_RULE_AUTO;
+    parsed.blocked = 1;
+    parsed.tier = CORE_GUARD_TIER_OFF;
+    core_guard_decision_t dsp = core_guard_evaluate_launch_ex(&parsed, CORE_RULE_HARDENED, 42, 1500, 113);
+    assert(dsp.use_corenext && dsp.tier == CORE_GUARD_TIER_HARDENED && parsed.blocked == 0 && parsed.strikes == 0);
 }
 
 static void test_portability_and_heuristics(void) {

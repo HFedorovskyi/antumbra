@@ -14,6 +14,20 @@ JBCTL="$BASEBIN/jbctl"
 
 case "$1" in
     remove|purge)
+        JBROOT_DIR=$(dirname "$BASEBIN")
+        LATED_PLIST="$JBROOT_DIR/Library/LaunchDaemons/com.antumbra.lated.plist"
+        if [ -f "$LATED_PLIST" ]; then
+            LCTL=""
+            if [ -x "$JBROOT_DIR/usr/bin/launchctl" ]; then
+                LCTL="$JBROOT_DIR/usr/bin/launchctl"
+            elif command -v launchctl >/dev/null 2>&1; then
+                LCTL="launchctl"
+            fi
+            if [ -n "$LCTL" ]; then
+                "$LCTL" unload "$LATED_PLIST" >/dev/null 2>&1 || true
+            fi
+        fi
+        killall -9 antumbra-lated >/dev/null 2>&1 || true
         if [ -f "$BASEBIN/systemhook.dylib.orig" ]; then
             cp -p "$BASEBIN/systemhook.dylib.orig" "$BASEBIN/systemhook.dylib.rest"
             chmod 755 "$BASEBIN/systemhook.dylib.rest"

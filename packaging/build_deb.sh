@@ -7,12 +7,14 @@ CORENEXT_DYLIB=${CORENEXT_DYLIB:-$ROOT/corenext/build/CoreNext.dylib}
 SHIM_DYLIB=${SHIM_DYLIB:-$ROOT/systemhook-shim/build/antumbra-systemhook.dylib}
 PREFS_BUNDLE=${PREFS_BUNDLE:-$ROOT/prefs/build/AntumbraPrefs.bundle}
 BLACKLIST_BIN=${BLACKLIST_BIN:-$ROOT/packaging/build/antumbra-blacklist}
+LATED_BIN=${LATED_BIN:-$ROOT/packaging/build/antumbra-lated}
 OUT_DIR=${OUT_DIR:-$ROOT/dist}
 
 [ -f "$CORENEXT_DYLIB" ] || { echo "missing CoreNext.dylib: $CORENEXT_DYLIB" >&2; exit 1; }
 [ -f "$SHIM_DYLIB" ] || { echo "missing antumbra-systemhook.dylib: $SHIM_DYLIB" >&2; exit 1; }
 [ -d "$PREFS_BUNDLE" ] || { echo "missing AntumbraPrefs.bundle: $PREFS_BUNDLE" >&2; exit 1; }
 [ -f "$BLACKLIST_BIN" ] || { echo "missing antumbra-blacklist: $BLACKLIST_BIN" >&2; exit 1; }
+[ -f "$LATED_BIN" ] || { echo "missing antumbra-lated: $LATED_BIN" >&2; exit 1; }
 
 STAGE=$(mktemp -d "${TMPDIR:-/tmp}/antumbra-deb.XXXXXX")
 chmod 755 "$STAGE"
@@ -20,6 +22,7 @@ trap 'rm -rf "$STAGE"' EXIT
 
 mkdir -p "$STAGE/DEBIAN" \
          "$STAGE/var/jb/basebin" \
+         "$STAGE/var/jb/Library/LaunchDaemons" \
          "$STAGE/var/jb/Library/PreferenceBundles" \
          "$STAGE/var/jb/Library/PreferenceLoader/Preferences" \
          "$STAGE/var/jb/usr/share/doc/me.fedorovskyi.antumbra" \
@@ -35,9 +38,11 @@ chmod 644 "$STAGE/DEBIAN/control"
 cp "$CORENEXT_DYLIB" "$STAGE/var/jb/basebin/CoreNext.dylib"
 cp "$SHIM_DYLIB" "$STAGE/var/jb/basebin/antumbra-systemhook.dylib"
 cp "$BLACKLIST_BIN" "$STAGE/var/jb/basebin/antumbra-blacklist"
+cp "$LATED_BIN" "$STAGE/var/jb/basebin/antumbra-lated"
 cp "$ROOT/packaging/rootless/antumbra_targets.default.txt" "$STAGE/var/jb/basebin/antumbra_targets.default.txt"
-chmod 755 "$STAGE/var/jb/basebin/CoreNext.dylib" "$STAGE/var/jb/basebin/antumbra-systemhook.dylib" "$STAGE/var/jb/basebin/antumbra-blacklist"
-chmod 644 "$STAGE/var/jb/basebin/antumbra_targets.default.txt"
+cp "$ROOT/packaging/rootless/com.antumbra.lated.plist" "$STAGE/var/jb/Library/LaunchDaemons/com.antumbra.lated.plist"
+chmod 755 "$STAGE/var/jb/basebin/CoreNext.dylib" "$STAGE/var/jb/basebin/antumbra-systemhook.dylib" "$STAGE/var/jb/basebin/antumbra-blacklist" "$STAGE/var/jb/basebin/antumbra-lated"
+chmod 644 "$STAGE/var/jb/basebin/antumbra_targets.default.txt" "$STAGE/var/jb/Library/LaunchDaemons/com.antumbra.lated.plist"
 
 cp -R "$PREFS_BUNDLE" "$STAGE/var/jb/Library/PreferenceBundles/AntumbraPrefs.bundle"
 chmod 755 "$STAGE/var/jb/Library/PreferenceBundles/AntumbraPrefs.bundle"

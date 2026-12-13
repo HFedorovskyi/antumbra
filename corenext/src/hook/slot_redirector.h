@@ -78,6 +78,14 @@ bool core_svc_find_mov_x16_x3_svc80(const uint8_t *code_buf, size_t code_size,
                                     size_t *out_off);
 
 /**
+ * Select up to `max_out` `svc #0; cset w8, hs` cluster offsets for Licel
+ * raw-syscall (getfsstat64) monitoring before the trailing outlier site.
+ */
+size_t core_svc_select_licel_cluster(const uint8_t *code_buf, size_t code_size,
+                                     const core_svc_hit_t *hits, size_t hit_count,
+                                     size_t *out_offsets, size_t max_out);
+
+/**
  * Inspect Mach-O64 load commands for active FairPlay encryption (`cryptid != 0`).
  */
 bool core_macho_is_encrypted(const void *mh);

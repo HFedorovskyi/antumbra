@@ -1556,7 +1556,7 @@ void core_svc_arm_licel_hw(const void *mh, const char *path) {
         uintptr_t site = (uintptr_t)mh + kOffs[i];
         uint32_t insn = 0;
         memcpy(&insn, (const void *)site, 4);
-        if (insn == CORE_ARM64_SVC_80 || insn == 0xd4000001u) {
+        if (insn == CORE_ARM64_SVC_80 || insn == CORE_ARM64_SVC_0) {
             hw_add_site(site, CORE_HW_KIND_SVC);
             added++;
         }
@@ -1566,14 +1566,24 @@ void core_svc_arm_licel_hw(const void *mh, const char *path) {
         core_rebind_parse_image(&img, mh);
         uint64_t text_va = 0, text_sz = 0, code_va = 0, code_sz = 0;
         if (find_code_section((const struct mach_header_64 *)mh, (intptr_t)img.slide,
-                              &text_va, &text_sz, &code_va, &code_sz) && code_sz > 0) {
-            core_svc_hit_t hits[32];
+                              &text_va, &text_sz, &code_va, &code_sz) && code_sz >= 8) {
+            core_svc_hit_t hits[64];
             size_t n = core_scan_svc_instructions((const uint8_t *)(uintptr_t)code_va,
-                                                  (size_t)code_sz, hits, 32);
-            for (size_t i = 0; i < n && added < CORE_MAX_HW_BPS; i++) {
-                if (!hits[i].is_svc_0) {
-                    hw_add_site((uintptr_t)(code_va + hits[i].offset), CORE_HW_KIND_SVC);
-                    added++;
+                                                  (size_t)code_sz, hits, 64);
+            size_t cluster[CORE_MAX_HW_BPS];
+            size_t cn = core_svc_select_licel_cluster((const uint8_t *)(uintptr_t)code_va,
+                                                      (size_t)code_sz, hits, n,
+                                                      cluster, CORE_MAX_HW_BPS);
+            for (size_t k = 0; k < cn && added < CORE_MAX_HW_BPS; k++) {
+                hw_add_site((uintptr_t)(code_va + cluster[k]), CORE_HW_KIND_SVC);
+                added++;
+            }
+            if (added == 0) {
+                for (size_t i = 0; i < n && added < CORE_MAX_HW_BPS; i++) {
+                    if (!hits[i].is_svc_0) {
+                        hw_add_site((uintptr_t)(code_va + hits[i].offset), CORE_HW_KIND_SVC);
+                        added++;
+                    }
                 }
             }
         }

@@ -2110,6 +2110,61 @@ static void *lookup_addr_rebind(uintptr_t resolved_addr, void *ctx) {
     return NULL;
 }
 
+#if defined(__arm64__) || defined(__aarch64__)
+#include <mach/arm/thread_status.h>
+extern kern_return_t thread_get_state(thread_read_t target_act, thread_state_flavor_t flavor,
+                                      thread_state_t old_state, mach_msg_type_number_t *old_stateCnt);
+static kern_return_t (*orig_thread_get_state)(thread_read_t, thread_state_flavor_t,
+                                              thread_state_t, mach_msg_type_number_t *) = NULL;
+
+static kern_return_t hook_thread_get_state(thread_read_t t, thread_state_flavor_t f,
+                                           thread_state_t s, mach_msg_type_number_t *c) {
+    kern_return_t kr = orig_thread_get_state ? orig_thread_get_state(t, f, s, c)
+                                             : thread_get_state(t, f, s, c);
+    if (kr == KERN_SUCCESS && f == ARM_DEBUG_STATE64 && s && c && *c >= ARM_DEBUG_STATE64_COUNT &&
+        g_prof.hook_hw_bp) {
+        arm_debug_state64_t *dbg = (arm_debug_state64_t *)s;
+        memset(dbg->__bvr, 0, sizeof(dbg->__bvr));
+        memset(dbg->__bcr, 0, sizeof(dbg->__bcr));
+        memset(dbg->__wvr, 0, sizeof(dbg->__wvr));
+        memset(dbg->__wcr, 0, sizeof(dbg->__wcr));
+        dbg->__mdscr_el1 &= ~1ULL;
+    }
+    return kr;
+}
+#endif
+
+static bool is_iosrt_safe_sym(const char *sn) {
+    if (!sn) return false;
+    static const char *const kAllow[] = {
+        "access", "lstat", "stat", "open", "fopen", "opendir", "__opendir2",
+        "getfsstat", "realpath$DARWIN_EXTSN",
+        "sysctl", "sysctlbyname",
+        "_dyld_image_count", "_dyld_get_image_name", "_dyld_get_image_header", "_dyld_get_image_vmaddr_slide",
+        "_dyld_register_func_for_add_image", "vm_protect", "vm_region_64", "signal", "__mprotect",
+        "dlsym", "__connect", "utimes", "NSClassFromString", "objc_getClass"
+    };
+    for (size_t i = 0; i < sizeof(kAllow) / sizeof(kAllow[0]); i++) {
+        if (strcmp(sn, kAllow[i]) == 0) return true;
+    }
+    return false;
+}
+
+static void *lookup_iosrt_safe(uintptr_t resolved_addr, void *ctx) {
+    Dl_info di;
+    memset(&di, 0, sizeof(di));
+    const char *sn = (orig_dladdr && orig_dladdr((const void *)resolved_addr, &di) && di.dli_sname) ? di.dli_sname : NULL;
+    if (!sn) return NULL;
+#if defined(__arm64__) || defined(__aarch64__)
+    if (strcmp(sn, "thread_get_state") == 0) {
+        if (!orig_thread_get_state) orig_thread_get_state = (void *)resolved_addr;
+        return (void *)hook_thread_get_state;
+    }
+#endif
+    if (!is_iosrt_safe_sym(sn)) return NULL;
+    return lookup_addr_rebind(resolved_addr, ctx);
+}
+
 static bool store_got_slot(uintptr_t slot, void *replacement, void *ctx) {
     (void)ctx;
     void **cell = (void **)slot;
@@ -2201,8 +2256,10 @@ size_t core_hooks_bind_image(const void *mh, const char *path) {
     uint32_t bound = core_rebind_image(mh, lookup_rebind, store_got_slot, NULL);
     uint32_t got_bound = 0;
     bool is_promon_img = core_svc_is_promon_image(mh);
-    if (!is_promon_img && bound == 0) {
-        got_bound = core_rebind_got_by_addr(mh, lookup_addr_rebind, store_got_slot, NULL);
+    bool is_iosrt = (path && strstr(path, "/ios_runtime") != NULL);
+    if (!is_promon_img && (bound == 0 || is_iosrt)) {
+        got_bound = core_rebind_got_by_addr(mh, is_iosrt ? lookup_iosrt_safe : lookup_addr_rebind,
+                                            is_iosrt ? store_data_slot : store_got_slot, NULL);
     }
     uint32_t total = bound + got_bound;
     if (total > 0) {

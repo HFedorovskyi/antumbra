@@ -1,8 +1,8 @@
 VERSION := 5.1.4
 
-.PHONY: all test corenext shim prefs blacklist deb clean
+.PHONY: all test corenext shim prefs blacklist lated deb clean
 
-all: test corenext shim prefs blacklist
+all: test corenext shim prefs blacklist lated
 
 test:
 	$(MAKE) -C corenext test
@@ -19,7 +19,10 @@ prefs:
 blacklist:
 	bash ./scripts/build.sh blacklist
 
-deb: corenext shim prefs blacklist
+lated:
+	bash ./scripts/build.sh lated
+
+deb: corenext shim prefs blacklist lated
 	bash ./packaging/build_deb.sh $(VERSION)
 
 clean:
