@@ -27,21 +27,6 @@ typedef struct {
     bool adapter_promon;
 } core_profile_t;
 
-/*
- * Build-calibrated constants / unresolved markers.
- * Any target-specific VA/RVA resolved dynamically or pending verification
- * is kept explicit with 0xFFFFFFFFFFFFFFFFULL sentinel for unresolved offsets.
- */
-#define CORE_OFFSET_UNRESOLVED 0xFFFFFFFFFFFFFFFFULL
-
-typedef struct {
-    const char *bundle_id;
-    const char *module_name;
-    const char *build_tag;
-    uint64_t check_jailbreak_rva; /* e.g. Revolut +[CheckJailbreak isJailBrokenFilesPresentInTheDirectory] */
-    uint64_t dsc_syscall_slot_rva; /* e.g. pushTanAppx __DATA pointer slot to libsystem_kernel+0xb3c */
-} core_target_calibration_t;
-
 /* Non-destructive stealth profile: zero __TEXT patching, zero DSC slot writes, zero HW-BP threads. */
 static inline core_profile_t core_profile_default_standard(void) {
     core_profile_t p = {

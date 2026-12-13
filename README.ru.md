@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="REFERENCE.md#русский">Документация</a> &nbsp; · &nbsp;
+  <a href="https://github.com/HFedorovskyi/antumbra/releases">Релизы</a> &nbsp; · &nbsp;
   <a href="https://github.com/HFedorovskyi/antumbra/issues">Обсуждение ошибок</a> &nbsp; · &nbsp;
   <a href="#авторы">Авторы</a>
 </p>
@@ -40,7 +40,7 @@ Antumbra — твик для iOS, который меняет то, как пр�
 <details>
 <summary><strong>Применимы ли результаты тестов к моему устройству?</strong></summary>
 
-В документации к версии 5.1 описаны тесты на iPhone 11 с iOS 18.6.2. Результаты относятся к этой конфигурации. Если у тебя всё работает иначе, укажи в сообщении свои версии iOS и Antumbra.
+Релизы проверяются на rootless Dopamine (iOS 15–18, включая iPhone 11 на iOS 18.6.2). Если у тебя всё работает иначе, укажи в сообщении модель iPhone, версии iOS и Antumbra.
 
 </details>
 

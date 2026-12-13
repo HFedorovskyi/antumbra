@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="REFERENCE.md#english">Project reference</a> &nbsp; · &nbsp;
+  <a href="https://github.com/HFedorovskyi/antumbra/releases">Releases</a> &nbsp; · &nbsp;
   <a href="https://github.com/HFedorovskyi/antumbra/issues">Issues</a> &nbsp; · &nbsp;
   <a href="#credits">Credits</a>
 </p>
@@ -40,7 +40,7 @@ The report includes the device model, iOS version, local file paths, saved prefe
 <details>
 <summary><strong>Does a test result apply to my device?</strong></summary>
 
-The 5.1 reference records tests on an iPhone 11 running iOS 18.6.2. Results apply to that setup. Include the versions on your own device when reporting a difference.
+Verified builds are tested on rootless Dopamine (iOS 15–18, including iPhone 11 on iOS 18.6.2). Include the iPhone model, iOS version, and Antumbra version on your own device when reporting a difference.
 
 </details>
 
