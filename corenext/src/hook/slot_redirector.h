@@ -90,4 +90,13 @@ size_t core_svc_select_licel_cluster(const uint8_t *code_buf, size_t code_size,
  */
 bool core_macho_is_encrypted(const void *mh);
 
+/**
+ * Scan `__text` for Promon's indirect syscall-slot call sequence
+ * (`adrp xR; add xR; ldr xR, [xR]; blr/br xR` or relaxed `adrp+ldr+blr/br`, R in {16, 17})
+ * whose computed slot VA falls in `[data_start, data_end)` (when non-empty).
+ */
+uintptr_t core_svc_find_promon_slot_va(const uint8_t *text_buf, size_t text_size,
+                                       uint64_t text_va,
+                                       uint64_t data_start, uint64_t data_end);
+
 #endif

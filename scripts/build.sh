@@ -35,6 +35,7 @@ C_CORE_SRCS=(
     corenext/src/hook/slot_redirector.c
     corenext/src/hook/pointer_stealth.c
     corenext/src/adapters/purelive_adapter.c
+    corenext/src/adapters/guard_sink_adapter.c
     corenext/src/svc/svc_encode.c
 )
 
@@ -163,7 +164,7 @@ case "${1:-deb}" in
         build_prefs
         build_blacklist
         build_lated
-        bash "$ROOT/packaging/build_deb.sh" "${2:-5.1.5}"
+        bash "$ROOT/packaging/build_deb.sh" "${2:-5.1.6}"
         ;;
     *) echo "usage: $0 [test|corenext|shim|prefs|blacklist|lated|deb [version]]" >&2; exit 2 ;;
 esac

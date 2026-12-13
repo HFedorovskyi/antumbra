@@ -115,7 +115,8 @@ static void inspect_loaded_image(const struct mach_header *mh, intptr_t slide) {
     if (g_profile.adapter_purelive && core_purelive_match(mh, path) != NULL) {
         size_t n = core_purelive_apply((void *)mh, path, &g_vm_guard);
         g_process_svc_guard = true;
-        log_ringf("purelive_applied=%zu path=%s", n, path ? path : "?");
+        size_t unpatched = core_svc_unpatch_all();
+        log_ringf("purelive_applied=%zu unpatched=%zu path=%s", n, unpatched, path ? path : "?");
     }
 
     bool is_oz_sdk = (path && strstr(path, "OZLivenessSDK") != NULL);
@@ -126,6 +127,11 @@ static void inspect_loaded_image(const struct mach_header *mh, intptr_t slide) {
         core_svc_arm_promon_hw(mh, path);
     }
 
+    if (!is_oz_sdk && g_profile.mode >= CORE_MODE_HARDENED &&
+        mh64->filetype == MH_EXECUTE) {
+        (void)core_svc_arm_guard_sink(mh, path);
+    }
+
     if (!is_oz_sdk && access("/tmp/cn_skip_rebind", F_OK) != 0 &&
         !(path && (strstr(path, "/HceSdk.framework/HceSdk") != NULL ||
                    strstr(path, "/Dynatrace.framework/Dynatrace") != NULL))) {
@@ -133,6 +139,7 @@ static void inspect_loaded_image(const struct mach_header *mh, intptr_t slide) {
     }
 
     bool skip_svc = g_process_svc_guard || core_purelive_should_skip_svc(mh, path) ||
+                    core_svc_has_promon_target() ||
                     is_oz_sdk ||
                     (access("/tmp/cn_skip_svc_patch", F_OK) == 0) ||
                     (path && (strstr(path, "EFRSDK") != NULL ||
@@ -144,6 +151,7 @@ static void inspect_loaded_image(const struct mach_header *mh, intptr_t slide) {
                               strstr(path, "AdjustSigSdk") != NULL ||
                               strstr(path, "TSHPaySDK") != NULL ||
                               strstr(path, "Akamai") != NULL ||
+                              strstr(path, "/D1.framework/") != NULL ||
                               strstr(path, "/Fool.app/") != NULL ||
                               strstr(path, "/ios_runtime") != NULL ||
                               strstr(path, "/TMX") != NULL));
@@ -180,6 +188,9 @@ static void inspect_loaded_image(const struct mach_header *mh, intptr_t slide) {
     if (!is_oz_sdk && g_profile.hook_dsc_slots && g_dsc_svc_gadget_count > 0 &&
         access("/tmp/cn_skip_dsc", F_OK) != 0) {
         (void)core_svc_patch_dsc_slots(mh, path, g_dsc_svc_gadgets, g_dsc_svc_gadget_count);
+    }
+    if (core_svc_has_promon_target()) {
+        (void)core_hooks_rebind_data_stubs();
     }
     core_next_flush_diag_now();
 }
@@ -306,6 +317,9 @@ static void core_next_ctor(void) {
     _dyld_register_func_for_add_image(inspect_loaded_image);
     dispatch_async(dispatch_get_main_queue(), ^{
         core_objc_try_late_hooks(NULL);
+        if (core_svc_has_promon_target()) {
+            (void)core_hooks_rebind_data_stubs();
+        }
         core_next_flush_diag_now();
     });
 

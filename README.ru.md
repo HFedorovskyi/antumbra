@@ -17,7 +17,7 @@
 Antumbra — твик для iOS, который меняет то, как приложения определяют наличие джейлбрейка. Общие параметры и настройки отдельных приложений находятся в разделе **Настройки → Antumbra**.
 
 <p align="center">
-  <sub>Версия 5.1.5 &nbsp; · &nbsp; iOS 15–18 &nbsp; · &nbsp; <code>me.fedorovskyi.antumbra</code></sub>
+  <sub>Версия 5.1.6 &nbsp; · &nbsp; iOS 15–18 &nbsp; · &nbsp; <code>me.fedorovskyi.antumbra</code></sub>
 </p>
 
 ## Что где находится

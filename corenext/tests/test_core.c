@@ -7,6 +7,7 @@
 #include <sys/socket.h>
 
 #include "../include/core_config.h"
+#include "../src/adapters/guard_sink_adapter.h"
 #include "../src/adapters/purelive_adapter.h"
 #include "../src/hook/macho_rebind.h"
 #include "../src/hook/pointer_stealth.h"
@@ -595,6 +596,76 @@ static void test_sockaddr_and_proc_info_scrub(void) {
     assert(!core_svc_has_antitamper_trap((const uint8_t *)clean_code, sizeof(clean_code)));
 }
 
+static void test_promon_slot_finder(void) {
+    /* 1. Classic 4-insn x17 stub: adrp x17, +0x20000; add x17, x17, #0x880; ldr x17, [x17]; blr x17 */
+    uint32_t p4_x17[4] = {
+        0x90000111U,
+        0x91220231U,
+        0xf9400231U,
+        0xd63f0220U,
+    };
+    uintptr_t s1 = core_svc_find_promon_slot_va((const uint8_t *)p4_x17, sizeof(p4_x17),
+                                                0x100004000ULL, 0x100020000ULL, 0x100030000ULL);
+    assert(s1 == 0x100024880ULL);
+    /* Reject if computed slot falls outside __DATA range */
+    assert(core_svc_find_promon_slot_va((const uint8_t *)p4_x17, sizeof(p4_x17),
+                                         0x100004000ULL, 0x100030000ULL, 0x100040000ULL) == 0);
+
+    /* 2. Linker-relaxed 3-insn x16 stub: adrp x16, +0x20000; ldr x16, [x16, #0x880]; br x16 */
+    uint32_t p3_x16[3] = {
+        0x90000110U,
+        0xf9444210U,
+        0xd61f0200U,
+    };
+    uintptr_t s2 = core_svc_find_promon_slot_va((const uint8_t *)p3_x16, sizeof(p3_x16),
+                                                0x100004000ULL, 0x100020000ULL, 0x100030000ULL);
+    assert(s2 == 0x100024880ULL);
+}
+
+static void test_guard_sink_discovery(void) {
+    uint32_t insns[384];
+    for (size_t i = 0; i < 384; i++) insns[i] = 0xd503201fU;
+
+    /* Negative: plain NOP buffer must not match. */
+    core_guard_sink_plan_t neg_plan;
+    assert(!core_guard_sink_discover(insns, 384, 0x10000ULL, 0x20000ULL, 0x22000ULL, &neg_plan));
+
+    /* Double movk x*, #0x5ecc, lsl #48 anchor at 0x10500 & 0x10510. */
+    insns[0x140] = 0xf2ebd98aU;
+    insns[0x144] = 0xf2ebd98bU;
+
+    /* Sink fn init at 0x10040: adrp+add -> 0x10200, adrp+str -> 0x20c80. */
+    insns[0x10] = 0x90000008U;
+    insns[0x11] = 0x91080108U;
+    insns[0x12] = 0x90000089U;
+    insns[0x13] = 0xf9064128U;
+
+    /* Pointer threshold guard before mov w1, #0x9f0 (slot 0x20278, +0x5d8). */
+    insns[0x30] = 0x90000088U;
+    insns[0x31] = 0xf9413d08U;
+    insns[0x32] = 0xb945d509U;
+    insns[0x33] = 0xb945d90aU;
+    insns[0x40] = 0x52813e01U;
+
+    /* Inline pair threshold guard before mov w2, #0xa5d (pair 0x21118 -> +0x2111c). */
+    insns[0x70] = 0xb0000088U;
+    insns[0x71] = 0x91046108U;
+    insns[0x72] = 0x29402909U;
+    insns[0x80] = 0x52814ba2U;
+
+    core_guard_sink_plan_t plan;
+    assert(core_guard_sink_discover(insns, 384, 0x10000ULL, 0x20000ULL, 0x22000ULL, &plan));
+    assert(plan.found);
+    assert(plan.anchor_movk_rva == 0x10500ULL);
+    assert(plan.sink_fn_rva == 0x10200ULL);
+    assert(plan.c80_slot_rva == 0x20c80ULL);
+    assert(plan.ptr_slot_count == 1U);
+    assert(plan.ptr_slots[0].slot_rva == 0x20278ULL);
+    assert(plan.ptr_slots[0].thresh_off == 0x5d8U);
+    assert(plan.inline_thresh_count == 1U);
+    assert(plan.inline_thresh_rvas[0] == 0x2111cULL);
+}
+
 int main(void) {
     test_path_norm_and_mounts();
     test_sysctl_tracker();
@@ -606,6 +677,8 @@ int main(void) {
     test_crash_guard_and_profiles();
     test_portability_and_heuristics();
     test_sockaddr_and_proc_info_scrub();
+    test_promon_slot_finder();
+    test_guard_sink_discovery();
     puts("core-next unit tests: all assertions passed");
     return 0;
 }

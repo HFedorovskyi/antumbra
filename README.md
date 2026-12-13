@@ -17,7 +17,7 @@
 Antumbra is an iOS tweak that changes how apps detect a jailbreak. You’ll find global preferences and individual app settings under **Settings → Antumbra**.
 
 <p align="center">
-  <sub>Version 5.1.5 &nbsp; · &nbsp; iOS 15–18 &nbsp; · &nbsp; <code>me.fedorovskyi.antumbra</code></sub>
+  <sub>Version 5.1.6 &nbsp; · &nbsp; iOS 15–18 &nbsp; · &nbsp; <code>me.fedorovskyi.antumbra</code></sub>
 </p>
 
 ## Inside Settings

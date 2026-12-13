@@ -32,6 +32,7 @@ C_CORE_SRCS := \
 	src/hook/slot_redirector.c \
 	src/hook/pointer_stealth.c \
 	src/adapters/purelive_adapter.c \
+	src/adapters/guard_sink_adapter.c \
 	src/svc/svc_encode.c
 
 OBJC_SRCS := \

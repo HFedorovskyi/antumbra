@@ -1826,7 +1826,7 @@ static void *hook_dlsym(void *handle, const char *symbol) {
             core_next_flush_diag_now();
         }
     }
-    if (g_ps && !core_svc_has_promon_target()) {
+    if (g_ps && !core_svc_is_promon_caller(caller)) {
         const core_stealth_sym_t *st = core_pointer_stealth_lookup_name(g_ps, symbol);
         if (st) return (void *)st->hook_addr;
     }
@@ -2223,13 +2223,18 @@ static bool store_data_slot(uintptr_t slot, void *replacement, void *ctx) {
 }
 
 size_t core_hooks_rebind_data_stubs(void) {
-    size_t cnt = atomic_load_explicit(&g_data_stub_mh_cnt, memory_order_acquire);
-    if (cnt > CORE_MAX_DATA_STUB_IMGS) cnt = CORE_MAX_DATA_STUB_IMGS;
     size_t total = 0;
-    for (size_t i = 0; i < cnt; i++) {
-        const void *mh = g_data_stub_mhs[i];
-        if (mh && core_svc_is_promon_image(mh)) {
-            total += core_rebind_data_stubs_by_addr(mh, lookup_addr_rebind, store_data_slot, on_data_stub_match, NULL);
+    const void *promon_mh = core_svc_promon_mh();
+    if (promon_mh) {
+        total += core_rebind_data_stubs_by_addr(promon_mh, lookup_addr_rebind, store_data_slot, on_data_stub_match, NULL);
+    } else {
+        size_t cnt = atomic_load_explicit(&g_data_stub_mh_cnt, memory_order_acquire);
+        if (cnt > CORE_MAX_DATA_STUB_IMGS) cnt = CORE_MAX_DATA_STUB_IMGS;
+        for (size_t i = 0; i < cnt; i++) {
+            const void *mh = g_data_stub_mhs[i];
+            if (mh && core_svc_is_promon_image(mh)) {
+                total += core_rebind_data_stubs_by_addr(mh, lookup_addr_rebind, store_data_slot, on_data_stub_match, NULL);
+            }
         }
     }
     if (total > 0) {
@@ -2274,7 +2279,7 @@ __attribute__((visibility("default")))
 void *core_next_dlsym_stealth(const char *symbol, const void *caller) {
     if (!symbol || !g_ps || !g_prof.dlsym_stealth) return NULL;
     if (caller && !is_caller_external((uintptr_t)caller)) return NULL;
-    if (core_svc_has_promon_target()) return NULL;
+    if (caller && core_svc_is_promon_caller((uintptr_t)caller)) return NULL;
     const core_stealth_sym_t *st = core_pointer_stealth_lookup_name(g_ps, symbol);
     return st ? (void *)st->hook_addr : NULL;
 }

@@ -187,3 +187,49 @@ bool core_macho_is_encrypted(const void *mh) {
     }
     return false;
 }
+
+static bool is_br_or_blr_reg(uint32_t insn, uint32_t reg) {
+    return insn == (0xd63f0000U | (reg << 5)) || insn == (0xd61f0000U | (reg << 5));
+}
+
+uintptr_t core_svc_find_promon_slot_va(const uint8_t *text_buf, size_t text_size,
+                                       uint64_t text_va,
+                                       uint64_t data_start, uint64_t data_end) {
+    if (!text_buf || text_size < 12) return 0;
+    for (size_t off = 0; off + 12 <= text_size; off += 4) {
+        uint32_t w0 = read_u32_le(text_buf + off);
+        if ((w0 & 0x9f000000U) != 0x90000000U) continue;
+        uint32_t rd = w0 & 0x1fU;
+        if (rd != 16U && rd != 17U) continue;
+
+        int64_t immlo = (int64_t)((w0 >> 29) & 3U);
+        int64_t immhi = (int64_t)((w0 >> 5) & 0x7ffffU);
+        int64_t page_off = ((immhi << 2) | immlo) << 12;
+        if (page_off & (1LL << 32)) page_off -= (1LL << 33);
+        uint64_t pc = text_va + (uint64_t)off;
+        uint64_t page_va = (uint64_t)((int64_t)(pc & ~0xfffULL) + page_off);
+
+        uint32_t w1 = read_u32_le(text_buf + off + 4);
+        uint32_t w2 = read_u32_le(text_buf + off + 8);
+        uint64_t cand = 0;
+
+        if (off + 16 <= text_size) {
+            uint32_t w3 = read_u32_le(text_buf + off + 12);
+            if ((w1 & 0xffc003ffU) == (0x91000000U | (rd << 5) | rd) &&
+                w2 == (0xf9400000U | (rd << 5) | rd) &&
+                is_br_or_blr_reg(w3, rd)) {
+                cand = page_va + (uint64_t)((w1 >> 10) & 0xfffU);
+            }
+        }
+        if (cand == 0 &&
+            (w1 & 0xffc003ffU) == (0xf9400000U | (rd << 5) | rd) &&
+            is_br_or_blr_reg(w2, rd)) {
+            cand = page_va + (uint64_t)((w1 >> 10) & 0xfffU) * 8ULL;
+        }
+        if (cand != 0 &&
+            (data_end <= data_start || (cand >= data_start && cand + 8 <= data_end))) {
+            return (uintptr_t)cand;
+        }
+    }
+    return 0;
+}
