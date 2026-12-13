@@ -59,6 +59,10 @@ fi
 
 LATED_PLIST="$JBROOT_DIR/Library/LaunchDaemons/com.antumbra.lated.plist"
 if [ -f "$LATED_PLIST" ]; then
+    chown 0:0 "$LATED_PLIST" 2>/dev/null || true
+    chmod 644 "$LATED_PLIST" 2>/dev/null || true
+    chown 0:0 "$BASEBIN/antumbra-lated" "$BASEBIN/CoreNext.dylib" "$BASEBIN/antumbra-blacklist" "$BASEBIN/systemhook.dylib" "$BASEBIN/antumbra-systemhook.dylib" 2>/dev/null || true
+    chmod 755 "$BASEBIN/antumbra-lated" "$BASEBIN/CoreNext.dylib" "$BASEBIN/antumbra-blacklist" "$BASEBIN/systemhook.dylib" "$BASEBIN/antumbra-systemhook.dylib" 2>/dev/null || true
     LCTL=""
     if [ -x "$JBROOT_DIR/usr/bin/launchctl" ]; then
         LCTL="$JBROOT_DIR/usr/bin/launchctl"
@@ -66,8 +70,11 @@ if [ -f "$LATED_PLIST" ]; then
         LCTL="launchctl"
     fi
     if [ -n "$LCTL" ]; then
+        "$LCTL" bootout system/com.antumbra.lated >/dev/null 2>&1 || true
         "$LCTL" unload "$LATED_PLIST" >/dev/null 2>&1 || true
-        "$LCTL" load -w "$LATED_PLIST" >/dev/null 2>&1 || "$LCTL" bootstrap system "$LATED_PLIST" >/dev/null 2>&1 || true
+        sleep 1
+        "$LCTL" bootstrap system "$LATED_PLIST" >/dev/null 2>&1 || "$LCTL" load -w "$LATED_PLIST" >/dev/null 2>&1 || true
+        "$LCTL" kickstart -k system/com.antumbra.lated >/dev/null 2>&1 || true
     fi
 fi
 
