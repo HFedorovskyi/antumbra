@@ -93,6 +93,35 @@ static void resolve_dsc_svc_gadget(void) {
     log_ringf("dsc_svc_gadgets=%zu base=%p", g_dsc_svc_gadget_count, (const void *)p);
 }
 
+static void start_purelive_data_guard(void *mh, const char *path) {
+    static dispatch_once_t once;
+    static void *s_mh = NULL;
+    static char s_path[512];
+    if (!mh || !path) return;
+    dispatch_once(&once, ^{
+        s_mh = mh;
+        strlcpy(s_path, path, sizeof(s_path));
+        dispatch_source_t t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
+                                                     dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0));
+        if (!t) return;
+        dispatch_source_set_timer(t, dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC),
+                                  40 * NSEC_PER_MSEC, 10 * NSEC_PER_MSEC);
+        static size_t s_total_restored = 0;
+        dispatch_source_set_event_handler(t, ^{
+            size_t r = core_purelive_apply_data(s_mh, s_path);
+            if (r > 0) {
+                size_t prev = __atomic_fetch_add(&s_total_restored, r, __ATOMIC_RELAXED);
+                if (prev == 0) {
+                    log_ringf("purelive_data_restored=%zu path=%s", r, s_path);
+                }
+            }
+        });
+        dispatch_resume(t);
+        /* Keep source alive intentionally for process lifetime (singleton guard). */
+        CFRetain((__bridge CFTypeRef)t);
+    });
+}
+
 static void inspect_loaded_image(const struct mach_header *mh, intptr_t slide) {
     if (!mh || mh->magic != MH_MAGIC_64 || mh == g_self_mh) return;
     const struct mach_header_64 *mh64 = (const struct mach_header_64 *)mh;
@@ -112,7 +141,11 @@ static void inspect_loaded_image(const struct mach_header *mh, intptr_t slide) {
         pthread_mutex_unlock(&g_state_lock);
     }
 
-    if (g_profile.adapter_purelive && core_purelive_match(mh, path) != NULL) {
+    const core_pl_image_desc_t *pl_desc = core_purelive_match(mh, path);
+    if (pl_desc != NULL && pl_desc->data_patch_count > 0 && g_profile.mode >= CORE_MODE_STANDARD) {
+        start_purelive_data_guard((void *)mh, path);
+    }
+    if (g_profile.adapter_purelive && pl_desc != NULL) {
         size_t n = core_purelive_apply((void *)mh, path, &g_vm_guard);
         g_process_svc_guard = true;
         size_t unpatched = core_svc_unpatch_all();

@@ -164,7 +164,7 @@ case "${1:-deb}" in
         build_prefs
         build_blacklist
         build_lated
-        bash "$ROOT/packaging/build_deb.sh" "${2:-5.1.7}"
+        bash "$ROOT/packaging/build_deb.sh" "${2:-5.1.8}"
         ;;
     *) echo "usage: $0 [test|corenext|shim|prefs|blacklist|lated|deb [version]]" >&2; exit 2 ;;
 esac

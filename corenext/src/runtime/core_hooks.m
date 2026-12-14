@@ -567,9 +567,60 @@ static kern_return_t hook_vm_protect(vm_map_t target, vm_address_t addr, vm_size
     return orig_vm_protect(target, addr, size, set_max, new_prot);
 }
 
+typedef struct {
+    uintptr_t lo;
+    uintptr_t hi;
+} core_hidden_span_t;
+
+static pthread_mutex_t g_hid_spans_lock = PTHREAD_MUTEX_INITIALIZER;
+static core_hidden_span_t g_hid_spans[32];
+static size_t g_hid_span_cnt = 0;
+static uint32_t g_hid_img_cnt = 0;
+
+static void refresh_hidden_spans_locked(uint32_t cnt) {
+    g_hid_span_cnt = 0;
+    g_hid_img_cnt = cnt;
+    for (uint32_t i = 0; i < cnt && g_hid_span_cnt < 32; i++) {
+        const char *nm = orig_dyld_get_image_name(i);
+        if (!nm || !core_objc_is_hidden_image_path(nm)) continue;
+        const struct mach_header_64 *mh = (const struct mach_header_64 *)orig_dyld_get_image_header(i);
+        if (!mh || mh->magic != MH_MAGIC_64) continue;
+        core_rebind_image_t simg;
+        core_rebind_parse_image(&simg, mh);
+        uintptr_t lo = UINTPTR_MAX;
+        uintptr_t hi = 0;
+        for (uint32_t s = 0; s < simg.nseg; s++) {
+            if (strncmp(simg.seg[s]->segname, "__PAGEZERO", 10) == 0 || simg.seg[s]->vmsize == 0) continue;
+            uintptr_t a = (uintptr_t)((intptr_t)simg.seg[s]->vmaddr + (intptr_t)simg.slide);
+            uintptr_t b = a + (uintptr_t)simg.seg[s]->vmsize;
+            if (a < lo) lo = a;
+            if (b > hi) hi = b;
+        }
+        if (hi > lo) {
+            g_hid_spans[g_hid_span_cnt++] = (core_hidden_span_t){ lo, hi };
+        }
+    }
+}
+
 static bool vm_addr_is_restricted(uintptr_t addr) {
     if (g_self_end > g_self_start && addr >= g_self_start && addr < g_self_end) return true;
     if (g_shim_end > g_shim_start && addr >= g_shim_start && addr < g_shim_end) return true;
+    if (orig_dyld_image_count && orig_dyld_get_image_name && orig_dyld_get_image_header) {
+        uint32_t cnt = orig_dyld_image_count();
+        pthread_mutex_lock(&g_hid_spans_lock);
+        if (cnt != g_hid_img_cnt) {
+            refresh_hidden_spans_locked(cnt);
+        }
+        bool hit = false;
+        for (size_t i = 0; i < g_hid_span_cnt; i++) {
+            if (addr >= g_hid_spans[i].lo && addr < g_hid_spans[i].hi) {
+                hit = true;
+                break;
+            }
+        }
+        pthread_mutex_unlock(&g_hid_spans_lock);
+        if (hit) return true;
+    }
     if (orig_dladdr) {
         Dl_info di;
         memset(&di, 0, sizeof(di));
@@ -1698,6 +1749,22 @@ typedef struct {
 static void *hook_dlsym(void *handle, const char *symbol);
 static int hook_dladdr(const void *addr, Dl_info *info);
 
+#if defined(__arm64__) || defined(__aarch64__)
+#include <mach/arm/thread_status.h>
+extern kern_return_t thread_get_state(thread_read_t target_act, thread_state_flavor_t flavor,
+                                      thread_state_t old_state, mach_msg_type_number_t *old_stateCnt);
+extern kern_return_t task_get_state(task_read_t target_task, thread_state_flavor_t flavor,
+                                    thread_state_t old_state, mach_msg_type_number_t *old_stateCnt);
+static kern_return_t (*orig_thread_get_state)(thread_read_t, thread_state_flavor_t,
+                                              thread_state_t, mach_msg_type_number_t *) = NULL;
+static kern_return_t (*orig_task_get_state)(task_read_t, thread_state_flavor_t,
+                                            thread_state_t, mach_msg_type_number_t *) = NULL;
+static kern_return_t hook_thread_get_state(thread_read_t t, thread_state_flavor_t f,
+                                           thread_state_t s, mach_msg_type_number_t *c);
+static kern_return_t hook_task_get_state(task_read_t t, thread_state_flavor_t f,
+                                         thread_state_t s, mach_msg_type_number_t *c);
+#endif
+
 static const core_rebind_entry_t *get_rebind_table(size_t *out_cnt) {
     static core_rebind_entry_t tbl[128];
     static size_t s_cnt = 0;
@@ -1735,6 +1802,12 @@ static const core_rebind_entry_t *get_rebind_table(size_t *out_cnt) {
         ADD_RB("_sysctl", hook_sysctl, orig_sysctl);
         ADD_RB("___sysctl", hook_sysctl, orig_sysctl);
         ADD_RB("_sysctlbyname", hook_sysctlbyname, orig_sysctlbyname);
+#if defined(__arm64__) || defined(__aarch64__)
+        if (!orig_thread_get_state) orig_thread_get_state = thread_get_state;
+        if (!orig_task_get_state) orig_task_get_state = task_get_state;
+        ADD_RB("_thread_get_state", hook_thread_get_state, orig_thread_get_state);
+        ADD_RB("_task_get_state", hook_task_get_state, orig_task_get_state);
+#endif
         ADD_RB("_vm_protect", hook_vm_protect, orig_vm_protect);
         ADD_RB("_vm_region_64", hook_vm_region_64, orig_vm_region_64);
         ADD_RB("_vm_region_recurse_64", hook_vm_region_recurse_64, orig_vm_region_recurse_64);
@@ -2082,6 +2155,10 @@ void core_hooks_init(const core_profile_t *profile,
         register_stealth_sym("objc_lookUpClass", (void *)orig_objc_lookUpClass, (void *)hook_objc_lookUpClass);
         register_stealth_sym("objc_getMetaClass", (void *)orig_objc_getMetaClass, (void *)hook_objc_getMetaClass);
         register_stealth_sym("NSClassFromString", (void *)orig_NSClassFromString, (void *)hook_NSClassFromString);
+#if defined(__arm64__) || defined(__aarch64__)
+        register_stealth_sym("thread_get_state", (void *)thread_get_state, (void *)hook_thread_get_state);
+        register_stealth_sym("task_get_state", (void *)task_get_state, (void *)hook_task_get_state);
+#endif
     }
 }
 
@@ -2111,18 +2188,9 @@ static void *lookup_addr_rebind(uintptr_t resolved_addr, void *ctx) {
 }
 
 #if defined(__arm64__) || defined(__aarch64__)
-#include <mach/arm/thread_status.h>
-extern kern_return_t thread_get_state(thread_read_t target_act, thread_state_flavor_t flavor,
-                                      thread_state_t old_state, mach_msg_type_number_t *old_stateCnt);
-static kern_return_t (*orig_thread_get_state)(thread_read_t, thread_state_flavor_t,
-                                              thread_state_t, mach_msg_type_number_t *) = NULL;
-
-static kern_return_t hook_thread_get_state(thread_read_t t, thread_state_flavor_t f,
-                                           thread_state_t s, mach_msg_type_number_t *c) {
-    kern_return_t kr = orig_thread_get_state ? orig_thread_get_state(t, f, s, c)
-                                             : thread_get_state(t, f, s, c);
-    if (kr == KERN_SUCCESS && f == ARM_DEBUG_STATE64 && s && c && *c >= ARM_DEBUG_STATE64_COUNT &&
-        g_prof.hook_hw_bp) {
+static void sanitize_arm_debug_state(thread_state_flavor_t f, thread_state_t s,
+                                     const mach_msg_type_number_t *c) {
+    if (f == ARM_DEBUG_STATE64 && s && c && *c >= ARM_DEBUG_STATE64_COUNT && g_prof.hook_hw_bp) {
         arm_debug_state64_t *dbg = (arm_debug_state64_t *)s;
         memset(dbg->__bvr, 0, sizeof(dbg->__bvr));
         memset(dbg->__bcr, 0, sizeof(dbg->__bcr));
@@ -2130,6 +2198,21 @@ static kern_return_t hook_thread_get_state(thread_read_t t, thread_state_flavor_
         memset(dbg->__wcr, 0, sizeof(dbg->__wcr));
         dbg->__mdscr_el1 &= ~1ULL;
     }
+}
+
+static kern_return_t hook_thread_get_state(thread_read_t t, thread_state_flavor_t f,
+                                           thread_state_t s, mach_msg_type_number_t *c) {
+    kern_return_t kr = orig_thread_get_state ? orig_thread_get_state(t, f, s, c)
+                                             : thread_get_state(t, f, s, c);
+    if (kr == KERN_SUCCESS) sanitize_arm_debug_state(f, s, c);
+    return kr;
+}
+
+static kern_return_t hook_task_get_state(task_read_t t, thread_state_flavor_t f,
+                                         thread_state_t s, mach_msg_type_number_t *c) {
+    kern_return_t kr = orig_task_get_state ? orig_task_get_state(t, f, s, c)
+                                           : task_get_state(t, f, s, c);
+    if (kr == KERN_SUCCESS) sanitize_arm_debug_state(f, s, c);
     return kr;
 }
 #endif
@@ -2159,6 +2242,10 @@ static void *lookup_iosrt_safe(uintptr_t resolved_addr, void *ctx) {
     if (strcmp(sn, "thread_get_state") == 0) {
         if (!orig_thread_get_state) orig_thread_get_state = (void *)resolved_addr;
         return (void *)hook_thread_get_state;
+    }
+    if (strcmp(sn, "task_get_state") == 0) {
+        if (!orig_task_get_state) orig_task_get_state = (void *)resolved_addr;
+        return (void *)hook_task_get_state;
     }
 #endif
     if (!is_iosrt_safe_sym(sn)) return NULL;

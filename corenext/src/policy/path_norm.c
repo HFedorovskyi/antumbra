@@ -340,3 +340,32 @@ bool core_scrub_exc_ports_reply(uint32_t *mw, uint32_t ozp) {
     mw[1] = (uint32_t)((cnt_idx + 1U + 3U * (size_t)out_n) * 4U);
     return true;
 }
+
+bool core_sanitize_xs_cookie_value(const char *val, char *out, size_t out_cap) {
+    if (!val || !out || out_cap == 0) return false;
+    if (strncmp(val, "R:", 2) != 0) return false;
+    const char *gs = strstr(val, "|GS:");
+    if (!gs) return false;
+
+    size_t len = strlen(val);
+    if (len + 1U > out_cap) return false;
+    memcpy(out, val, len + 1U);
+
+    bool changed = false;
+    /* Normalize top-level colon flags before |GS: (e.g. R:1 -> R:0, RH:1 -> RH:0). */
+    size_t gs_off = (size_t)(gs - val);
+    for (size_t i = 0; i + 1 < gs_off; i++) {
+        if (out[i] == ':' && out[i + 1] >= '1' && out[i + 1] <= '9') {
+            out[i + 1] = '0';
+            changed = true;
+        }
+    }
+    /* Inside GS:<tokens> up to next '|' or end, reset any `=<nonzero_digit>` to `=0`. */
+    for (size_t i = gs_off + 4U; i + 1 < len && out[i] != '|'; i++) {
+        if (out[i] == '=' && out[i + 1] >= '1' && out[i + 1] <= '9') {
+            out[i + 1] = '0';
+            changed = true;
+        }
+    }
+    return changed;
+}

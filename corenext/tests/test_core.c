@@ -666,6 +666,81 @@ static void test_guard_sink_discovery(void) {
     assert(plan.inline_thresh_rvas[0] == 0x2111cULL);
 }
 
+static void test_facetec_data_guard_and_xs_sanitizer(void) {
+    /* Verify runtime __DATA slot restoration for FaceTecSDK 9.7.151 without touching __TEXT */
+    size_t img_sz = 0x656000U;
+    uint8_t *img = (uint8_t *)calloc(1U, img_sz);
+    assert(img != NULL);
+
+    core_mach_header64_t *mh = (core_mach_header64_t *)img;
+    mh->magic = CORE_MH_MAGIC_64;
+    mh->ncmds = 3;
+    mh->sizeofcmds = (uint32_t)(sizeof(core_segment64_t) * 2U + sizeof(core_uuid_lc_t));
+
+    uint8_t *lc = img + sizeof(*mh);
+    core_segment64_t *text = (core_segment64_t *)lc;
+    text->cmd = CORE_LC_SEGMENT_64;
+    text->cmdsize = sizeof(*text);
+    memcpy(text->segname, "__TEXT", 6);
+    text->vmaddr = 0;
+    text->vmsize = 0x655000U;
+    text->fileoff = 0;
+    text->filesize = 0x655000U;
+    lc += sizeof(*text);
+
+    core_segment64_t *data_seg = (core_segment64_t *)lc;
+    data_seg->cmd = CORE_LC_SEGMENT_64;
+    data_seg->cmdsize = sizeof(*data_seg);
+    memcpy(data_seg->segname, "__DATA", 6);
+    data_seg->vmaddr = 0x655000U;
+    data_seg->vmsize = 0x1000U;
+    data_seg->fileoff = 0x655000U;
+    data_seg->filesize = 0x1000U;
+    lc += sizeof(*data_seg);
+
+    core_uuid_lc_t *u = (core_uuid_lc_t *)lc;
+    u->cmd = CORE_LC_UUID;
+    u->cmdsize = sizeof(*u);
+    uint8_t ft_uuid[16] = { 0x86, 0xc0, 0x9d, 0xd4, 0x48, 0x40, 0x3e, 0x9b,
+                            0x85, 0x2c, 0xa8, 0x55, 0xc0, 0xa4, 0x72, 0x72 };
+    memcpy(u->uuid, ft_uuid, 16);
+
+    const char *ft_path = "/App/Frameworks/FaceTecSDK.framework/FaceTecSDK";
+    assert(core_purelive_match(img, ft_path) != NULL);
+    assert(core_purelive_should_skip_svc(img, ft_path));
+
+    uint64_t *slot = (uint64_t *)(img + 0x655008U);
+    uint64_t bad = (uint64_t)(uintptr_t)img + 0x304898ULL;
+    uint64_t good = (uint64_t)(uintptr_t)img + 0x342ba0ULL;
+
+    *slot = good;
+    assert(core_purelive_apply_data(img, ft_path) == 0U);
+    assert(*slot == good);
+
+    *slot = bad;
+    assert(core_purelive_apply_data(img, ft_path) == 1U);
+    assert(*slot == good);
+    assert(core_purelive_apply_data(img, ft_path) == 0U);
+
+    *slot = 0x12345678ULL;
+    assert(core_purelive_apply_data(img, ft_path) == 0U);
+    assert(*slot == 0x12345678ULL);
+
+    free(img);
+
+    /* Verify xs telemetry cookie sanitizer */
+    char buf[128];
+    assert(core_sanitize_xs_cookie_value("R:0|E:0|RH:0|N:0|GS:SL=1_R=1", buf, sizeof(buf)));
+    assert(strcmp(buf, "R:0|E:0|RH:0|N:0|GS:SL=0_R=0") == 0);
+
+    assert(core_sanitize_xs_cookie_value("R:1|E:0|RH:1|N:0|GS:R=1_SL=1", buf, sizeof(buf)));
+    assert(strcmp(buf, "R:0|E:0|RH:0|N:0|GS:R=0_SL=0") == 0);
+
+    assert(!core_sanitize_xs_cookie_value("R:0|E:0|RH:0|N:0|GS:R=0_SL=0", buf, sizeof(buf)));
+    assert(!core_sanitize_xs_cookie_value("session=1|GS:R=1", buf, sizeof(buf)));
+    assert(!core_sanitize_xs_cookie_value("R:0|E:0|GS:R=1", buf, 8));
+}
+
 int main(void) {
     test_path_norm_and_mounts();
     test_sysctl_tracker();
@@ -679,6 +754,7 @@ int main(void) {
     test_sockaddr_and_proc_info_scrub();
     test_promon_slot_finder();
     test_guard_sink_discovery();
+    test_facetec_data_guard_and_xs_sanitizer();
     puts("core-next unit tests: all assertions passed");
     return 0;
 }

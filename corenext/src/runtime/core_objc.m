@@ -57,6 +57,9 @@ static _Atomic bool g_licel_installed = false;
 static _Atomic bool g_licel_seen = false;
 static _Atomic bool g_transakt_installed = false;
 static _Atomic bool g_mp_installed = false;
+static _Atomic bool g_wk_cookie_installed = false;
+static void (*orig_ns_cookie_setCookie)(id, SEL, NSHTTPCookie *);
+static void (*orig_wk_cookie_setCookie)(id, SEL, NSHTTPCookie *, id);
 static NSDictionary<NSString *, NSString *> *(*orig_procEnvironment)(id, SEL);
 
 static NSError *make_no_such_file_err(NSString *path) {
@@ -637,12 +640,58 @@ static void try_install_mobileprotect_adapter(void) {
     }
 }
 
+static id maybe_sanitize_xs_cookie(id cookie) {
+    if (!cookie || ![cookie isKindOfClass:[NSHTTPCookie class]]) return cookie;
+    NSHTTPCookie *c = (NSHTTPCookie *)cookie;
+    NSString *name = [c name];
+    if (!name || ![name isEqualToString:@"xs"]) return cookie;
+    NSString *val = [c value];
+    if (!val || [val length] == 0 || [val length] >= 512) return cookie;
+    const char *raw = [val UTF8String];
+    char clean[512];
+    if (!raw || !core_sanitize_xs_cookie_value(raw, clean, sizeof(clean))) return cookie;
+    NSMutableDictionary *props = [[c properties] mutableCopy];
+    if (!props) return cookie;
+    NSString *cleanStr = [NSString stringWithUTF8String:clean];
+    if (!cleanStr) return cookie;
+    props[NSHTTPCookieValue] = cleanStr;
+    NSHTTPCookie *updated = [NSHTTPCookie cookieWithProperties:props];
+    if (!updated) return cookie;
+    objc_logf("SANITIZE_XS", clean);
+    return updated;
+}
+
+static void hook_ns_cookie_setCookie(id self, SEL _cmd, NSHTTPCookie *cookie) {
+    NSHTTPCookie *sanitized = maybe_sanitize_xs_cookie(cookie);
+    orig_ns_cookie_setCookie(self, _cmd, sanitized);
+}
+
+static void hook_wk_cookie_setCookie(id self, SEL _cmd, NSHTTPCookie *cookie, id completionHandler) {
+    NSHTTPCookie *sanitized = maybe_sanitize_xs_cookie(cookie);
+    orig_wk_cookie_setCookie(self, _cmd, sanitized, completionHandler);
+}
+
+static void try_install_wk_cookie_adapter(void) {
+    if (atomic_load_explicit(&g_wk_cookie_installed, memory_order_acquire)) return;
+    Class wk_store = objc_getClass("WKHTTPCookieStore");
+    if (!wk_store) return;
+    bool exp = false;
+    if (atomic_compare_exchange_strong(&g_wk_cookie_installed, &exp, true)) {
+        swizzle_method(wk_store, @selector(setCookie:completionHandler:),
+                       (IMP)hook_wk_cookie_setCookie, (IMP *)&orig_wk_cookie_setCookie, false);
+        if (g_objc_diag) {
+            core_diag_ring_push(g_objc_diag, "wk_cookie_adapter_installed");
+        }
+    }
+}
+
 void core_objc_try_late_hooks(const char *loaded_path) {
     static _Atomic uint32_t g_late_scanned_cnt = 0;
     if (!loaded_path) {
         uint32_t cnt = _dyld_image_count();
         if (cnt != 0 && cnt == atomic_load_explicit(&g_late_scanned_cnt, memory_order_relaxed) &&
-            atomic_load_explicit(&g_uikit_url_installed, memory_order_relaxed)) {
+            atomic_load_explicit(&g_uikit_url_installed, memory_order_relaxed) &&
+            atomic_load_explicit(&g_wk_cookie_installed, memory_order_relaxed)) {
             return;
         }
         atomic_store_explicit(&g_late_scanned_cnt, cnt, memory_order_relaxed);
@@ -657,11 +706,17 @@ void core_objc_try_late_hooks(const char *loaded_path) {
         strstr(loaded_path, ".app/") != NULL) {
         try_install_mobileprotect_adapter();
     }
+    if (!loaded_path ||
+        strstr(loaded_path, "WebKit") != NULL ||
+        strstr(loaded_path, ".app/") != NULL) {
+        try_install_wk_cookie_adapter();
+    }
     bool url_done = atomic_load_explicit(&g_uikit_url_installed, memory_order_relaxed);
     bool licel_done = atomic_load_explicit(&g_licel_installed, memory_order_relaxed);
     bool transakt_done = atomic_load_explicit(&g_transakt_installed, memory_order_relaxed);
     bool mp_done = atomic_load_explicit(&g_mp_installed, memory_order_relaxed);
-    if (url_done && licel_done && transakt_done && mp_done) return;
+    bool wk_done = atomic_load_explicit(&g_wk_cookie_installed, memory_order_relaxed);
+    if (url_done && licel_done && transakt_done && mp_done && wk_done) return;
 
     Class ui_app = objc_getClass("UIApplication");
     static _Atomic int s_tries = 0;
@@ -756,6 +811,8 @@ void core_objc_install(core_diag_ring_t *diag) {
                    (IMP)hook_bundleForClass, (IMP *)&orig_bundleForClass, true);
     swizzle_method([NSBundle class], @selector(objectForInfoDictionaryKey:),
                    (IMP)hook_objectForInfoKey, (IMP *)&orig_objectForInfoKey, false);
+    swizzle_method([NSHTTPCookieStorage class], @selector(setCookie:),
+                   (IMP)hook_ns_cookie_setCookie, (IMP *)&orig_ns_cookie_setCookie, false);
 
     core_objc_try_late_hooks(NULL);
     if (g_objc_diag) {

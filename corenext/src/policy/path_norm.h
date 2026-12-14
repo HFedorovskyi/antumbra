@@ -61,4 +61,11 @@ void core_scrub_proc_info(int pid, int self_pid, int flavor, void *buf, int len)
  */
 bool core_scrub_exc_ports_reply(uint32_t *mw, uint32_t ozp);
 
+/**
+ * Normalize security telemetry cookie values matching the `R:...|GS:...` format
+ * by clearing `=1` / `:1` anomaly flags to `0` while keeping structure intact.
+ * Returns true if `out` received a modified value, false if unchanged.
+ */
+bool core_sanitize_xs_cookie_value(const char *val, char *out, size_t out_cap);
+
 #endif
