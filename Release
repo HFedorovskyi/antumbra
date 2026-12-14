@@ -6,14 +6,14 @@ Codename: ios
 Architectures: iphoneos-arm64
 Components: main
 Description: Antumbra Rootless Repository (iOS 15-18)
-Date: Mon, 14 Dec 2026 22:05:58 +0000
+Date: Mon, 14 Dec 2026 23:05:45 +0000
 MD5Sum:
- b7cb81f03d2ff4cbf8b9a5906e4495c5             5854 Packages
- e89be0b10747ac6c3a90a932256d3ff8             1096 Packages.gz
- 0d59400ae4db8ef31b525bcb9b41caf1             1353 Packages.bz2
- eb06c11929a923fe05dfb49e1d978d51             1088 Packages.xz
+ 563185c6fef11d7b7862eee782184c6d             6831 Packages
+ 427dd37b6ecd018abef1e55233c8110a             1197 Packages.gz
+ 4a49eff0065edbb3f677f04d76f376f1             1422 Packages.bz2
+ 0eab9410a39fcca9cddd512d4695ee18             1176 Packages.xz
 SHA256:
- 30dfed6a98b0d01dab3a0e59c4bd014496120c28310bf1abe6d9df5740c25e06             5854 Packages
- 19da94168f09650bb70303fa311d1c9aacb3e98008f8c4796be35e76a530d676             1096 Packages.gz
- 2a63dad65ce337b86681e770c04d85950e192551a1de4c9fe066d0493ff9d6f8             1353 Packages.bz2
- 188508c6784e257e6ae427327503c6afdc01347a135fdc0f84902f73d2cb16ee             1088 Packages.xz
+ d448c6bc5d2c5c5a02ba65d6ff500aa65d6bf47f346251a4829489500737c253             6831 Packages
+ 50843294a16543ee80b00bb5fad8ea05a633564fe6a0ab60d76b7a2fd73d6caf             1197 Packages.gz
+ 61f4c41edcb743def14edafceacb940af827d70c87d752400db445687ef56e19             1422 Packages.bz2
+ 858d7d8f961bb5f750e1efb022b9359f64600d0363cbb26f271ff69ad219410d             1176 Packages.xz
