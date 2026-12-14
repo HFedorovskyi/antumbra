@@ -57,6 +57,14 @@ elif [ -f "$BASEBIN/corenext_targets.txt" ] && ! grep -q '/S-pushTAN.app/' "$BAS
     printf '\n@hardened:/S-pushTAN.app/\n' >> "$BASEBIN/corenext_targets.txt"
 fi
 
+# Reset stale crash-guard locks from prior builds so updated CoreNext retries apps cleanly.
+for g in /var/mobile/Containers/Data/Application/*/Library/Application\ Support/Antumbra/cn_guard.txt; do
+    [ -f "$g" ] || continue
+    if grep -Eq '^(blocked=1|tier=off|strikes=[1-9])' "$g" 2>/dev/null; then
+        rm -f "$g" 2>/dev/null || true
+    fi
+done
+
 LATED_PLIST="$JBROOT_DIR/Library/LaunchDaemons/com.antumbra.lated.plist"
 if [ -f "$LATED_PLIST" ]; then
     chown 0:0 "$LATED_PLIST" 2>/dev/null || true
