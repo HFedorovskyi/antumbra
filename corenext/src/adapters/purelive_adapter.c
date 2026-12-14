@@ -403,3 +403,124 @@ size_t core_purelive_restore_slots(core_pl_watch_table_t *table) {
     }
     return restored;
 }
+
+static void pl_span_window(uintptr_t lo, uintptr_t hi, core_pl_watch_window_t *win) {
+    uint32_t bits = 3;
+    while (bits < 12) {
+        uint64_t mask = (1ULL << bits) - 1ULL;
+        uintptr_t base = (uintptr_t)((uint64_t)lo & ~mask);
+        if ((uint64_t)hi < (uint64_t)base + (1ULL << bits)) {
+            win->base = base;
+            win->mask_bits = bits;
+            return;
+        }
+        bits++;
+    }
+    win->base = (uintptr_t)((uint64_t)lo & ~((1ULL << 12) - 1ULL));
+    win->mask_bits = 12;
+}
+
+size_t core_purelive_compute_watch_windows(const core_pl_watch_table_t *table,
+                                           core_pl_watch_window_t *out,
+                                           size_t max_out) {
+    if (!table || !out || max_out == 0 || table->count == 0) return 0;
+
+    uintptr_t addrs[CORE_PL_MAX_WATCH_SLOTS];
+    size_t n = 0;
+    size_t limit = table->count < CORE_PL_MAX_WATCH_SLOTS ? table->count : CORE_PL_MAX_WATCH_SLOTS;
+    for (size_t i = 0; i < limit; i++) {
+        uintptr_t a = table->slots[i].slot_va & ~(uintptr_t)7U;
+        if (a == 0) continue;
+        addrs[n++] = a;
+    }
+    if (n == 0) return 0;
+
+    for (size_t i = 1; i < n; i++) {
+        uintptr_t key = addrs[i];
+        size_t j = i;
+        while (j > 0 && addrs[j - 1] > key) {
+            addrs[j] = addrs[j - 1];
+            j--;
+        }
+        addrs[j] = key;
+    }
+
+    size_t uniq = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (uniq == 0 || addrs[i] != addrs[uniq - 1]) {
+            addrs[uniq++] = addrs[i];
+        }
+    }
+
+    typedef struct {
+        uintptr_t lo;
+        uintptr_t hi;
+        core_pl_watch_window_t win;
+    } pl_cluster_t;
+
+    pl_cluster_t clusters[CORE_PL_MAX_WATCH_SLOTS];
+    size_t nc = uniq;
+    for (size_t i = 0; i < nc; i++) {
+        clusters[i].lo = addrs[i];
+        clusters[i].hi = addrs[i] + 7U;
+        pl_span_window(clusters[i].lo, clusters[i].hi, &clusters[i].win);
+    }
+
+    while (nc > max_out) {
+        size_t best_idx = SIZE_MAX;
+        uint32_t best_bits = 64;
+        uint64_t best_span = UINT64_MAX;
+        for (size_t i = 0; i + 1 < nc; i++) {
+            core_pl_watch_window_t cand;
+            pl_span_window(clusters[i].lo, clusters[i + 1].hi, &cand);
+            uint64_t wend = (uint64_t)cand.base + (1ULL << cand.mask_bits);
+            if ((uint64_t)clusters[i + 1].hi >= wend) continue;
+            uint64_t span = (uint64_t)(clusters[i + 1].hi - clusters[i].lo);
+            if (cand.mask_bits < best_bits ||
+                (cand.mask_bits == best_bits && span < best_span)) {
+                best_bits = cand.mask_bits;
+                best_span = span;
+                best_idx = i;
+            }
+        }
+        if (best_idx == SIZE_MAX) {
+            nc = max_out;
+            break;
+        }
+        clusters[best_idx].hi = clusters[best_idx + 1].hi;
+        pl_span_window(clusters[best_idx].lo, clusters[best_idx].hi, &clusters[best_idx].win);
+
+        /* Absorb adjacent clusters that already fall inside the new aligned window. */
+        uintptr_t wend = (uintptr_t)((uint64_t)clusters[best_idx].win.base +
+                                     (1ULL << clusters[best_idx].win.mask_bits));
+        size_t drop_end = best_idx + 2;
+        while (drop_end < nc && clusters[drop_end].hi < wend) {
+            clusters[best_idx].hi = clusters[drop_end].hi;
+            drop_end++;
+        }
+        size_t removed = drop_end - (best_idx + 1);
+        memmove(&clusters[best_idx + 1], &clusters[drop_end],
+                (nc - drop_end) * sizeof(clusters[0]));
+        nc -= removed;
+    }
+
+    for (size_t i = 0; i < nc; i++) {
+        out[i] = clusters[i].win;
+    }
+    return nc;
+}
+
+bool core_purelive_find_slot(const core_pl_watch_table_t *table,
+                             uintptr_t fault_addr,
+                             uint64_t *out_init_val) {
+    if (!table || fault_addr == 0) return false;
+    uintptr_t aligned = fault_addr & ~(uintptr_t)7U;
+    size_t limit = table->count < CORE_PL_MAX_WATCH_SLOTS ? table->count : CORE_PL_MAX_WATCH_SLOTS;
+    for (size_t i = 0; i < limit; i++) {
+        if (table->slots[i].slot_va == aligned) {
+            if (out_init_val) *out_init_val = table->slots[i].init_val;
+            return true;
+        }
+    }
+    return false;
+}

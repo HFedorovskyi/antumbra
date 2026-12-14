@@ -1687,7 +1687,7 @@ static int hook___mac_syscall(const char *policy, int call, void *arg) {
         const uint64_t *blk = (const uint64_t *)arg;
         const char *op = (blk[2] >= 0x100000000ULL) ? (const char *)(uintptr_t)blk[2] : NULL;
         const char *path = (blk[4] >= 0x100000000ULL) ? (const char *)(uintptr_t)blk[4] : NULL;
-        if (op && strcmp(op, "file-test-existence") == 0 && path && core_path_is_restricted(path)) {
+        if (op && strncmp(op, "file-", 5) == 0 && path && core_path_is_restricted(path)) {
             if (blk[0] >= 0x100000000ULL) {
                 uint32_t *res = (uint32_t *)(uintptr_t)blk[0];
                 *res = ENOENT;

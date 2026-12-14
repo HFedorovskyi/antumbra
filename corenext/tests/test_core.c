@@ -883,6 +883,41 @@ static void test_universal_purelive_slot_discovery(void) {
     free(raw);
 }
 
+static void test_purelive_watch_windows(void) {
+    core_pl_watch_table_t tbl;
+    memset(&tbl, 0, sizeof(tbl));
+    for (size_t i = 0; i < 14U; i++) {
+        tbl.slots[i].slot_va = (uintptr_t)(0x10077cd88ULL + i * 8ULL);
+        tbl.slots[i].init_val = 0x10004af3cULL + i * 0x10ULL;
+    }
+    tbl.count = 14U;
+
+    core_pl_watch_window_t wins[CORE_PL_MAX_WATCH_WINDOWS];
+    size_t nw = core_purelive_compute_watch_windows(&tbl, wins, CORE_PL_MAX_WATCH_WINDOWS);
+    assert(nw > 0U && nw <= CORE_PL_MAX_WATCH_WINDOWS);
+    for (size_t i = 0; i < tbl.count; i++) {
+        bool covered = false;
+        for (size_t w = 0; w < nw; w++) {
+            uint64_t end = (uint64_t)wins[w].base + (1ULL << wins[w].mask_bits);
+            if (tbl.slots[i].slot_va >= wins[w].base && tbl.slots[i].slot_va + 7U < end) {
+                covered = true;
+                break;
+            }
+        }
+        assert(covered);
+    }
+    /* Adjacent bytes outside 0x77cd80..ff must stay uncovered. */
+    for (size_t w = 0; w < nw; w++) {
+        assert(wins[w].base >= 0x10077cd80ULL);
+    }
+
+    uint64_t val = 0;
+    assert(core_purelive_find_slot(&tbl, 0x10077cdf0ULL, &val) && val == 0x10004af3cULL + 13ULL * 0x10ULL);
+    assert(core_purelive_find_slot(&tbl, 0x10077cdf4ULL, &val) && val == 0x10004af3cULL + 13ULL * 0x10ULL);
+    assert(!core_purelive_find_slot(&tbl, 0x10077cd80ULL, &val));
+    assert(!core_purelive_find_slot(&tbl, 0x10077cdf8ULL, &val));
+}
+
 int main(void) {
     test_path_norm_and_mounts();
     test_sysctl_tracker();
@@ -898,6 +933,7 @@ int main(void) {
     test_guard_sink_discovery();
     test_facetec_data_guard_and_xs_sanitizer();
     test_universal_purelive_slot_discovery();
+    test_purelive_watch_windows();
     puts("core-next unit tests: all assertions passed");
     return 0;
 }

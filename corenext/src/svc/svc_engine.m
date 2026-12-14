@@ -877,7 +877,7 @@ int core_svc_dispatch(core_svc_frame_t *f) {
             const uint64_t *blk = (const uint64_t *)(uintptr_t)f->x[2];
             const char *op = NULL, *path = NULL;
             if (blk[2] >= 0x100000000ULL && blk[4] >= 0x100000000ULL &&
-                safe_cstr_nonempty(blk[2], &op) && strcmp(op, "file-test-existence") == 0 &&
+                safe_cstr_nonempty(blk[2], &op) && strncmp(op, "file-", 5) == 0 &&
                 safe_cstr_nonempty(blk[4], &path) && core_path_is_restricted(path)) {
                 if (blk[0] >= 0x100000000ULL) {
                     uint32_t *res = (uint32_t *)(uintptr_t)blk[0];
@@ -939,11 +939,26 @@ int core_svc_dispatch(core_svc_frame_t *f) {
 }
 
 /* ---- OZLivenessSDK hardware-breakpoint inline-syscall forge ---- */
-static const uint8_t kOzLivenessUuid[16] = {
-    0x97, 0xeb, 0xc9, 0x37, 0x74, 0x2f, 0x3c, 0x77,
-    0xaa, 0x98, 0xca, 0xd1, 0xa5, 0x5e, 0x41, 0xa4
+typedef struct {
+    uint8_t uuid[16];
+    uintptr_t offs[4];
+    size_t count;
+} core_oz_build_desc_t;
+
+static const core_oz_build_desc_t kOzKnownBuilds[] = {
+    {
+        .uuid = { 0x97, 0xeb, 0xc9, 0x37, 0x74, 0x2f, 0x3c, 0x77,
+                  0xaa, 0x98, 0xca, 0xd1, 0xa5, 0x5e, 0x41, 0xa4 },
+        .offs = { 0xec3cULL, 0, 0, 0 },
+        .count = 1,
+    },
+    {
+        .uuid = { 0x1d, 0x96, 0x36, 0x5c, 0x17, 0xce, 0x36, 0x75,
+                  0xb5, 0xea, 0x53, 0x92, 0xea, 0x97, 0xe2, 0x4e },
+        .offs = { 0xd7dcULL, 0xbbf8ULL, 0, 0 },
+        .count = 2,
+    },
 };
-#define CORE_OZ_SVC_THUNK_OFF 0xec3cULL
 #define CORE_OZ_DBG_BCR       0x1e1ULL
 #define CORE_OZ_DBG_WCR       ((0xffULL << 5) | (2ULL << 3) | (2ULL << 1) | 1ULL)
 
@@ -971,6 +986,10 @@ static bool g_oz_need_rearm = false;
 static _Atomic bool g_hw_stepping = false;
 static _Atomic uintptr_t g_promon_slot = 0;
 static _Atomic uintptr_t g_promon_watch_slot = 0;
+static core_pl_watch_table_t g_pl_hw_table;
+static core_pl_watch_window_t g_pl_windows[CORE_PL_MAX_WATCH_WINDOWS];
+static _Atomic size_t g_pl_win_count = 0;
+static atomic_flag g_pl_hw_lock = ATOMIC_FLAG_INIT;
 
 static void hw_arm_all_threads(bool log_first);
 static void hw_arm_single_thread(thread_act_t th);
@@ -1019,26 +1038,46 @@ static void oz_set_pc(arm_thread_state64_t *ts, uintptr_t pc) {
 #endif
 }
 
+static void hw_fill_debug_state(arm_debug_state64_t *dbg, size_t *out_cnt,
+                                bool include_watchpoints) {
+    memset(dbg, 0, sizeof(*dbg));
+    size_t cnt = atomic_load_explicit(&g_hw_bp_count, memory_order_acquire);
+    if (cnt > CORE_MAX_HW_BPS) cnt = CORE_MAX_HW_BPS;
+    for (size_t k = 0; k < cnt; k++) {
+        dbg->__bvr[k] = (uint64_t)g_hw_bps[k].addr;
+        dbg->__bcr[k] = CORE_OZ_DBG_BCR;
+    }
+    if (include_watchpoints) {
+        size_t widx = 0;
+        uintptr_t ws = atomic_load_explicit(&g_promon_watch_slot, memory_order_acquire);
+        if (ws != 0) {
+            dbg->__wvr[widx] = (uint64_t)ws;
+            dbg->__wcr[widx] = CORE_OZ_DBG_WCR;
+            widx++;
+        }
+        size_t wcnt = atomic_load_explicit(&g_pl_win_count, memory_order_acquire);
+        if (wcnt > CORE_PL_MAX_WATCH_WINDOWS) wcnt = CORE_PL_MAX_WATCH_WINDOWS;
+        for (size_t k = 0; k < wcnt && widx < CORE_PL_MAX_WATCH_WINDOWS; k++) {
+            dbg->__wvr[widx] = (uint64_t)g_pl_windows[k].base;
+            dbg->__wcr[widx] = CORE_OZ_DBG_WCR | ((uint64_t)g_pl_windows[k].mask_bits << 24);
+            widx++;
+        }
+    }
+    if (out_cnt) *out_cnt = cnt;
+}
+
 static void hw_arm_all_threads(bool log_first) {
     size_t cnt = atomic_load_explicit(&g_hw_bp_count, memory_order_acquire);
-    if (cnt == 0) return;
-    if (cnt > CORE_MAX_HW_BPS) cnt = CORE_MAX_HW_BPS;
+    uintptr_t ws = atomic_load_explicit(&g_promon_watch_slot, memory_order_acquire);
+    size_t wcnt = atomic_load_explicit(&g_pl_win_count, memory_order_acquire);
+    if (cnt == 0 && ws == 0 && wcnt == 0) return;
 
     thread_act_array_t list = NULL;
     mach_msg_type_number_t n = 0;
     if (task_threads(mach_task_self(), &list, &n) != KERN_SUCCESS || !list) return;
 
     arm_debug_state64_t dbg;
-    memset(&dbg, 0, sizeof(dbg));
-    for (size_t k = 0; k < cnt; k++) {
-        dbg.__bvr[k] = (uint64_t)g_hw_bps[k].addr;
-        dbg.__bcr[k] = CORE_OZ_DBG_BCR;
-    }
-    uintptr_t ws = atomic_load_explicit(&g_promon_watch_slot, memory_order_acquire);
-    if (ws != 0) {
-        dbg.__wvr[0] = (uint64_t)ws;
-        dbg.__wcr[0] = CORE_OZ_DBG_WCR;
-    }
+    hw_fill_debug_state(&dbg, &cnt, true);
 
     kern_return_t tsk_kr = task_set_state(mach_task_self(), ARM_DEBUG_STATE64,
                                           (thread_state_t)&dbg, ARM_DEBUG_STATE64_COUNT);
@@ -1144,8 +1183,11 @@ static kern_return_t oz_handle_exc(exception_type_t type, mach_port_t thread,
     }
 
     size_t cnt = atomic_load_explicit(&g_hw_bp_count, memory_order_acquire);
+    uintptr_t ws = atomic_load_explicit(&g_promon_watch_slot, memory_order_acquire);
+    size_t wcnt = atomic_load_explicit(&g_pl_win_count, memory_order_acquire);
     if (type == EXC_BREAKPOINT && flavor == ARM_THREAD_STATE64 &&
-        old_cnt >= ARM_THREAD_STATE64_COUNT && cnt > 0) {
+        old_cnt >= ARM_THREAD_STATE64_COUNT && (cnt > 0 || ws != 0 || wcnt > 0)) {
+        if (cnt > CORE_MAX_HW_BPS) cnt = CORE_MAX_HW_BPS;
         arm_thread_state64_t *st = (arm_thread_state64_t *)new_st;
         uintptr_t pc = (uintptr_t)arm_thread_state64_get_pc(*st);
         size_t hit_idx = SIZE_MAX;
@@ -1172,7 +1214,7 @@ static kern_return_t oz_handle_exc(exception_type_t type, mach_port_t thread,
                     const char *op = NULL, *path = NULL;
                     if (blk[2] >= 0x100000000ULL && blk[4] >= 0x100000000ULL &&
                         safe_cstr_nonempty(st->__x[0], &policy) && strcmp(policy, "Sandbox") == 0 &&
-                        safe_cstr_nonempty(blk[2], &op) && strcmp(op, "file-test-existence") == 0 &&
+                        safe_cstr_nonempty(blk[2], &op) && strncmp(op, "file-", 5) == 0 &&
                         safe_cstr_nonempty(blk[4], &path) && core_path_is_restricted(path)) {
                         if (blk[0] >= 0x100000000ULL) {
                             *(volatile uint32_t *)(uintptr_t)blk[0] = (uint32_t)ENOENT;
@@ -1258,39 +1300,51 @@ static kern_return_t oz_handle_exc(exception_type_t type, mach_port_t thread,
             }
             return KERN_SUCCESS;
         }
-        uintptr_t ws = atomic_load_explicit(&g_promon_watch_slot, memory_order_acquire);
-        if (ws != 0) {
+        if (ws != 0 || wcnt > 0) {
             uint32_t insn = *(const uint32_t *)pc;
             bool is_brk = ((insn & 0xffe0001fU) == 0xd4200000U);
             bool da_trap = (code && code_cnt >= 1 && (uint32_t)code[0] == 0x102U);
             if (!is_brk && da_trap) {
+                uint64_t fa = (code_cnt >= 2) ? (uint64_t)code[1] : (uint64_t)ws;
                 uintptr_t cand = extract_store_val_x(st, insn);
-                uint64_t cur = *(const uint64_t *)ws;
-                uintptr_t mh_base = atomic_load_explicit(&g_promon_mh, memory_order_acquire);
-                uintptr_t pc_rva = (mh_base && pc > mh_base && pc < mh_base + 0x2000000ULL) ? (pc - mh_base) : pc;
-                bool added = (cand != 0 && insn_is_svc_ret(cand) && hw_add_site(cand, CORE_HW_KIND_SVC));
-                svc_logf("PROMON_SLOT_WR pc=%#llx insn=%#x cand=%#llx cur=%#llx added=%d",
-                         (unsigned long long)pc_rva, insn,
-                         (unsigned long long)cand, (unsigned long long)cur, added ? 1 : 0);
-                core_next_flush_diag_now();
-                if (added) {
-                    hw_arm_all_threads(false);
-                }
-                /* Let the store execute untouched (never mutate *slot_p), then step and re-arm WVR0. */
-                arm_debug_state64_t dbg;
-                mach_msg_type_number_t dc = ARM_DEBUG_STATE64_COUNT;
-                memset(&dbg, 0, sizeof(dbg));
-                if (thread != MACH_PORT_NULL &&
-                    thread_get_state(thread, ARM_DEBUG_STATE64, (thread_state_t)&dbg, &dc) == KERN_SUCCESS) {
-                    size_t ncnt = atomic_load_explicit(&g_hw_bp_count, memory_order_acquire);
-                    if (ncnt > CORE_MAX_HW_BPS) ncnt = CORE_MAX_HW_BPS;
-                    for (size_t k = 0; k < ncnt; k++) {
-                        dbg.__bvr[k] = (uint64_t)g_hw_bps[k].addr;
-                        dbg.__bcr[k] = CORE_OZ_DBG_BCR;
+                bool is_promon = (ws != 0 && fa != 0 &&
+                                  (fa & ~7ULL) == ((uint64_t)ws & ~7ULL));
+
+                if (!is_promon && wcnt > 0 && fa >= 0x100000000ULL) {
+                    uint64_t good_val = 0;
+                    bool is_pl_slot = false;
+                    while (atomic_flag_test_and_set_explicit(&g_pl_hw_lock, memory_order_acquire)) {}
+                    is_pl_slot = core_purelive_find_slot(&g_pl_hw_table, (uintptr_t)fa, &good_val);
+                    atomic_flag_clear_explicit(&g_pl_hw_lock, memory_order_release);
+
+                    if (is_pl_slot && cand != (uintptr_t)good_val) {
+                        /* Keep anti-tamper __DATA slot untouched synchronously (skip overwrite). */
+                        oz_set_pc(st, pc + 4);
+                        return KERN_SUCCESS;
                     }
-                    dbg.__wcr[0] = 0;
-                    (void)thread_set_state(thread, ARM_DEBUG_STATE64,
-                                           (thread_state_t)&dbg, ARM_DEBUG_STATE64_COUNT);
+                }
+
+                if (is_promon) {
+                    uint64_t cur = *(const uint64_t *)ws;
+                    uintptr_t mh_base = atomic_load_explicit(&g_promon_mh, memory_order_acquire);
+                    uintptr_t pc_rva = (mh_base && pc > mh_base && pc < mh_base + 0x2000000ULL) ? (pc - mh_base) : pc;
+                    bool added = (cand != 0 && insn_is_svc_ret(cand) && hw_add_site(cand, CORE_HW_KIND_SVC));
+                    svc_logf("PROMON_SLOT_WR pc=%#llx insn=%#x cand=%#llx cur=%#llx added=%d",
+                             (unsigned long long)pc_rva, insn,
+                             (unsigned long long)cand, (unsigned long long)cur, added ? 1 : 0);
+                    core_next_flush_diag_now();
+                    if (added) {
+                        hw_arm_all_threads(false);
+                    }
+                }
+
+                /* Disarm watchpoints momentarily to step an allowed write, then re-arm. */
+                arm_debug_state64_t dbg;
+                size_t ncnt = 0;
+                hw_fill_debug_state(&dbg, &ncnt, false);
+                if (thread != MACH_PORT_NULL &&
+                    thread_set_state(thread, ARM_DEBUG_STATE64,
+                                     (thread_state_t)&dbg, ARM_DEBUG_STATE64_COUNT) == KERN_SUCCESS) {
                     g_oz_rearm_slot = SIZE_MAX;
                     g_oz_rearm_pc = pc;
                     g_oz_rearm_thread = thread;
@@ -1371,14 +1425,19 @@ static void *oz_exc_recv_thread(void *arg) {
                 }
             }
             if (slot == SIZE_MAX) {
-                uintptr_t ws = atomic_load_explicit(&g_promon_watch_slot, memory_order_acquire);
-                if (ws != 0) {
-                    uintptr_t post = (uintptr_t)core_strip_u64(*(volatile uint64_t *)ws);
+                uintptr_t pws = atomic_load_explicit(&g_promon_watch_slot, memory_order_acquire);
+                if (pws != 0) {
+                    uintptr_t post = (uintptr_t)core_strip_u64(*(volatile uint64_t *)pws);
                     if (post != 0 && insn_is_svc_ret(post) && hw_add_site(post, CORE_HW_KIND_SVC)) {
                         svc_logf("PROMON_SLOT_POST post=%#llx", (unsigned long long)post);
                         core_next_flush_diag_now();
                         hw_arm_all_threads(false);
                     }
+                }
+                if (atomic_load_explicit(&g_pl_win_count, memory_order_acquire) > 0) {
+                    while (atomic_flag_test_and_set_explicit(&g_pl_hw_lock, memory_order_acquire)) {}
+                    (void)core_purelive_restore_slots(&g_pl_hw_table);
+                    atomic_flag_clear_explicit(&g_pl_hw_lock, memory_order_release);
                 }
                 hw_arm_single_thread(g_oz_rearm_thread);
             } else if (site != 0) {
@@ -1409,20 +1468,12 @@ static pthread_introspection_hook_t g_prev_introspection_hook = NULL;
 
 static void hw_arm_single_thread(thread_act_t th) {
     size_t cnt = atomic_load_explicit(&g_hw_bp_count, memory_order_acquire);
-    if (cnt == 0 || th == MACH_PORT_NULL) return;
-    if (cnt > CORE_MAX_HW_BPS) cnt = CORE_MAX_HW_BPS;
+    uintptr_t ws = atomic_load_explicit(&g_promon_watch_slot, memory_order_acquire);
+    size_t wcnt = atomic_load_explicit(&g_pl_win_count, memory_order_acquire);
+    if ((cnt == 0 && ws == 0 && wcnt == 0) || th == MACH_PORT_NULL) return;
 
     arm_debug_state64_t dbg;
-    memset(&dbg, 0, sizeof(dbg));
-    for (size_t k = 0; k < cnt; k++) {
-        dbg.__bvr[k] = (uint64_t)g_hw_bps[k].addr;
-        dbg.__bcr[k] = CORE_OZ_DBG_BCR;
-    }
-    uintptr_t ws = atomic_load_explicit(&g_promon_watch_slot, memory_order_acquire);
-    if (ws != 0) {
-        dbg.__wvr[0] = (uint64_t)ws;
-        dbg.__wcr[0] = CORE_OZ_DBG_WCR;
-    }
+    hw_fill_debug_state(&dbg, &cnt, true);
     if (thread_set_state(th, ARM_DEBUG_STATE64, (thread_state_t)&dbg,
                          ARM_DEBUG_STATE64_COUNT) != KERN_SUCCESS && cnt > 4) {
         for (size_t k = 4; k < cnt; k++) {
@@ -1526,40 +1577,82 @@ static bool hw_add_site(uintptr_t addr, int kind) {
     return true;
 }
 
+void core_svc_arm_purelive_watch(const core_pl_watch_slot_t *slots, size_t count) {
+    if (!slots || count == 0) return;
+
+    core_pl_watch_window_t wins[CORE_PL_MAX_WATCH_WINDOWS];
+    while (atomic_flag_test_and_set_explicit(&g_pl_hw_lock, memory_order_acquire)) {}
+    size_t n = count < CORE_PL_MAX_WATCH_SLOTS ? count : CORE_PL_MAX_WATCH_SLOTS;
+    memcpy(g_pl_hw_table.slots, slots, n * sizeof(slots[0]));
+    g_pl_hw_table.count = n;
+    size_t max_win = atomic_load_explicit(&g_promon_watch_slot, memory_order_acquire) != 0
+                         ? (CORE_PL_MAX_WATCH_WINDOWS - 1U)
+                         : CORE_PL_MAX_WATCH_WINDOWS;
+    size_t wcnt = core_purelive_compute_watch_windows(&g_pl_hw_table, wins, max_win);
+    if (wcnt > 0) {
+        memcpy(g_pl_windows, wins, wcnt * sizeof(wins[0]));
+    }
+    atomic_store_explicit(&g_pl_win_count, wcnt, memory_order_release);
+    atomic_flag_clear_explicit(&g_pl_hw_lock, memory_order_release);
+
+    if (wcnt > 0) {
+        kern_return_t kr = hw_ensure_started();
+        hw_arm_all_threads(true);
+        svc_logf("PL_HW_WATCH slots=%zu windows=%zu kr=%d", n, wcnt, (int)kr);
+    }
+}
+
 void core_svc_arm_oz_hwforge(const void *mh, const char *path) {
     if (!mh || !path || strstr(path, "OZLivenessSDK") == NULL) return;
     core_rebind_image_t img;
     core_rebind_parse_image(&img, mh);
 
-    uintptr_t site = 0;
-    if (img.has_uuid && memcmp(img.uuid, kOzLivenessUuid, 16) == 0) {
-        uintptr_t cand = (uintptr_t)mh + CORE_OZ_SVC_THUNK_OFF;
-        uint32_t insn0 = 0, insn1 = 0;
-        memcpy(&insn0, (const void *)cand, 4);
-        memcpy(&insn1, (const void *)(cand + 4), 4);
-        if (insn0 == 0xaa0303f0u && insn1 == CORE_ARM64_SVC_80) {
-            site = cand;
+    uintptr_t sites[4] = {0};
+    size_t site_count = 0;
+
+    if (img.has_uuid) {
+        for (size_t b = 0; b < sizeof(kOzKnownBuilds) / sizeof(kOzKnownBuilds[0]); b++) {
+            if (memcmp(img.uuid, kOzKnownBuilds[b].uuid, 16) == 0) {
+                for (size_t k = 0; k < kOzKnownBuilds[b].count && site_count < 4; k++) {
+                    uintptr_t cand = (uintptr_t)mh + kOzKnownBuilds[b].offs[k];
+                    uint32_t insn0 = 0, insn1 = 0;
+                    memcpy(&insn0, (const void *)cand, 4);
+                    memcpy(&insn1, (const void *)(cand + 4), 4);
+                    if (insn0 == 0xaa0303f0u && insn1 == CORE_ARM64_SVC_80) {
+                        sites[site_count++] = cand;
+                    }
+                }
+                break;
+            }
         }
     }
-    if (site == 0) {
+    if (site_count == 0) {
         uint64_t text_va = 0, text_sz = 0, code_va = 0, code_sz = 0;
-        size_t found_off = 0;
         if (find_code_section((const struct mach_header_64 *)mh, (intptr_t)img.slide,
-                              &text_va, &text_sz, &code_va, &code_sz) &&
-            core_svc_find_mov_x16_x3_svc80((const uint8_t *)(uintptr_t)code_va,
-                                           (size_t)code_sz, &found_off)) {
-            site = (uintptr_t)(code_va + found_off);
+                              &text_va, &text_sz, &code_va, &code_sz)) {
+            size_t pos = 0;
+            while (site_count < 4 && pos + 8 <= (size_t)code_sz) {
+                size_t found_off = 0;
+                if (!core_svc_find_mov_x16_x3_svc80((const uint8_t *)(uintptr_t)(code_va + pos),
+                                                    (size_t)code_sz - pos, &found_off)) {
+                    break;
+                }
+                sites[site_count++] = (uintptr_t)(code_va + pos + found_off);
+                pos += found_off + 8;
+            }
         }
     }
-    if (site == 0) {
+    if (site_count == 0) {
         svc_logf("OZ_HWFORGE_NOTFOUND %s", path);
         return;
     }
 
-    hw_add_site(site, CORE_HW_KIND_OZ);
+    for (size_t i = 0; i < site_count; i++) {
+        hw_add_site(sites[i], CORE_HW_KIND_OZ);
+    }
     kern_return_t kr = hw_ensure_started();
     hw_arm_all_threads(true);
-    svc_logf("OZ_HWFORGE_ARMED site=%p kr=%d", (const void *)site, (int)kr);
+    svc_logf("OZ_HWFORGE_ARMED count=%zu first=%p kr=%d", site_count, (const void *)sites[0], (int)kr);
 }
 
 void core_svc_arm_licel_hw(const void *mh, const char *path) {

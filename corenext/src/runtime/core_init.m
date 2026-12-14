@@ -122,7 +122,8 @@ static void ensure_purelive_data_guard_timer(void) {
 }
 
 static size_t register_purelive_watch_slots(const struct mach_header *mh,
-                                            const core_pl_image_desc_t *pl_desc) {
+                                            const core_pl_image_desc_t *pl_desc,
+                                            bool arm_hw_watch) {
     core_pl_watch_table_t discovered;
     memset(&discovered, 0, sizeof(discovered));
     size_t n = core_purelive_discover_slots(mh, &discovered);
@@ -166,10 +167,18 @@ static size_t register_purelive_watch_slots(const struct mach_header *mh,
             added++;
         }
     }
+    size_t total_pl_slots = g_pl_watch.count;
+    core_pl_watch_slot_t watch_snap[CORE_PL_MAX_WATCH_SLOTS];
+    if (total_pl_slots > 0) {
+        memcpy(watch_snap, g_pl_watch.slots, total_pl_slots * sizeof(watch_snap[0]));
+    }
     pthread_mutex_unlock(&g_pl_watch_lock);
 
     if (added > 0 || n > 0) {
         ensure_purelive_data_guard_timer();
+    }
+    if (arm_hw_watch && total_pl_slots > 0) {
+        core_svc_arm_purelive_watch(watch_snap, total_pl_slots);
     }
     return added;
 }
@@ -193,10 +202,11 @@ static void inspect_loaded_image(const struct mach_header *mh, intptr_t slide) {
         pthread_mutex_unlock(&g_state_lock);
     }
 
+    bool is_oz_sdk = (path && strstr(path, "OZLivenessSDK") != NULL);
     const core_pl_image_desc_t *pl_desc = core_purelive_match(mh, path);
     size_t dyn_slots = 0;
     if (g_profile.mode >= CORE_MODE_STANDARD) {
-        dyn_slots = register_purelive_watch_slots(mh, pl_desc);
+        dyn_slots = register_purelive_watch_slots(mh, pl_desc, is_oz_sdk && g_profile.hook_hw_bp);
         if (dyn_slots > 0) {
             log_ringf("purelive_dynamic_slots=%zu base=%p path=%s", dyn_slots, (const void *)mh, path ? path : "?");
         }
@@ -207,8 +217,6 @@ static void inspect_loaded_image(const struct mach_header *mh, intptr_t slide) {
         size_t unpatched = core_svc_unpatch_all();
         log_ringf("purelive_applied=%zu unpatched=%zu path=%s", n, unpatched, path ? path : "?");
     }
-
-    bool is_oz_sdk = (path && strstr(path, "OZLivenessSDK") != NULL);
 
     if (g_profile.hook_hw_bp) {
         core_svc_arm_oz_hwforge(mh, path);

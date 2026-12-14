@@ -55,7 +55,8 @@ size_t core_purelive_apply(void *mh, const char *path, core_vm_guard_t *guard);
  */
 size_t core_purelive_apply_data(void *mh, const char *path);
 
-#define CORE_PL_MAX_WATCH_SLOTS 128
+#define CORE_PL_MAX_WATCH_SLOTS   128
+#define CORE_PL_MAX_WATCH_WINDOWS 4
 
 typedef struct {
     uintptr_t slot_va;
@@ -66,6 +67,28 @@ typedef struct {
     core_pl_watch_slot_t slots[CORE_PL_MAX_WATCH_SLOTS];
     size_t count;
 } core_pl_watch_table_t;
+
+typedef struct {
+    uintptr_t base;
+    uint32_t mask_bits;
+} core_pl_watch_window_t;
+
+/**
+ * Pack registered slot addresses into up to `max_out` aligned power-of-2
+ * hardware watchpoint windows ([base, base + (1ULL << mask_bits))).
+ * Returns number of windows written to `out`.
+ */
+size_t core_purelive_compute_watch_windows(const core_pl_watch_table_t *table,
+                                           core_pl_watch_window_t *out,
+                                           size_t max_out);
+
+/**
+ * Look up `fault_addr` (aligned down to 8 bytes) in `table`. Returns true and
+ * writes load-time `init_val` if `fault_addr` hits a registered slot exactly.
+ */
+bool core_purelive_find_slot(const core_pl_watch_table_t *table,
+                             uintptr_t fault_addr,
+                             uint64_t *out_init_val);
 
 /**
  * Scan a loaded Mach-O image for anti-tamper __DATA.__data function-pointer

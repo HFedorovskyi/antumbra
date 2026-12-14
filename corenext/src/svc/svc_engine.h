@@ -6,6 +6,7 @@
 #include <stdint.h>
 
 #include "../../include/core_config.h"
+#include "../adapters/purelive_adapter.h"
 #include "../hook/pointer_stealth.h"
 #include "../policy/sysctl_tracker.h"
 #include "../policy/vm_guard.h"
@@ -75,6 +76,7 @@ int core_svc_dispatch(core_svc_frame_t *frame);
  * when the calibrated build (UUID 97EBC937-742F-3C77-AA98-CAD1A55E41A4) loads.
  */
 void core_svc_arm_oz_hwforge(const void *mh, const char *path);
+void core_svc_arm_purelive_watch(const core_pl_watch_slot_t *slots, size_t count);
 void core_svc_arm_licel_hw(const void *mh, const char *path);
 void core_svc_arm_promon_hw(const void *mh, const char *path);
 bool core_svc_arm_guard_sink(const void *mh, const char *path);
