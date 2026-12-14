@@ -741,6 +741,148 @@ static void test_facetec_data_guard_and_xs_sanitizer(void) {
     assert(!core_sanitize_xs_cookie_value("R:0|E:0|GS:R=1", buf, 8));
 }
 
+static uint32_t encode_adrp_test(uint32_t rd, uint64_t pc, uint64_t target_page) {
+    int64_t delta_pages = ((int64_t)(target_page & ~0xfffULL) - (int64_t)(pc & ~0xfffULL)) >> 12;
+    uint32_t immlo = (uint32_t)(delta_pages & 3LL);
+    uint32_t immhi = (uint32_t)((delta_pages >> 2) & 0x7ffffLL);
+    return 0x90000000U | (immlo << 29) | (immhi << 5) | (rd & 0x1fU);
+}
+
+static uint32_t encode_add_imm12_test(uint32_t rd, uint32_t rn, uint32_t imm12) {
+    return 0x91000000U | ((imm12 & 0xfffU) << 10) | ((rn & 0x1fU) << 5) | (rd & 0x1fU);
+}
+
+static uint32_t encode_str_uoff64_test(uint32_t rt, uint32_t rn, uint32_t byte_off) {
+    return 0xf9000000U | (((byte_off >> 3) & 0xfffU) << 10) | ((rn & 0x1fU) << 5) | (rt & 0x1fU);
+}
+
+static uint32_t encode_ldrb_uoff_test(uint32_t rt, uint32_t rn, uint32_t byte_off) {
+    return 0x39400000U | ((byte_off & 0xfffU) << 10) | ((rn & 0x1fU) << 5) | (rt & 0x1fU);
+}
+
+static void test_universal_purelive_slot_discovery(void) {
+    /* Synthetic page-aligned Mach-O 64 exercising both FaceTec (ADRP+STR / ADRP+LDRB)
+     * and PureLive/EFR (ADRP+ADD+STR / ADRP+ADD+LDRB) universal __DATA slot guards. */
+    size_t img_size = 0x5000U;
+    uint8_t *raw = (uint8_t *)calloc(1, img_size + 0x1000U);
+    assert(raw != NULL);
+    uint8_t *img = (uint8_t *)(((uintptr_t)raw + 0xfffULL) & ~0xfffULL);
+
+    core_mach_header64_t *mh = (core_mach_header64_t *)img;
+    mh->magic = CORE_MH_MAGIC_64;
+    mh->ncmds = 2;
+    mh->sizeofcmds = (uint32_t)(2 * sizeof(core_segment64_t) + 3 * sizeof(core_section64_t));
+
+    uint8_t *lc = img + sizeof(*mh);
+    core_segment64_t *text_seg = (core_segment64_t *)lc;
+    text_seg->cmd = CORE_LC_SEGMENT_64;
+    text_seg->cmdsize = (uint32_t)(sizeof(*text_seg) + sizeof(core_section64_t));
+    memcpy(text_seg->segname, "__TEXT", 6);
+    text_seg->vmaddr = 0;
+    text_seg->vmsize = 0x2000U;
+    text_seg->fileoff = 0;
+    text_seg->filesize = 0x2000U;
+    text_seg->nsects = 1;
+    core_section64_t *text_sec = (core_section64_t *)(text_seg + 1);
+    memcpy(text_sec->sectname, "__text", 6);
+    memcpy(text_sec->segname, "__TEXT", 6);
+    text_sec->addr = 0x1000U;
+    text_sec->size = 0x1000U;
+    text_sec->offset = 0x1000U;
+    lc += text_seg->cmdsize;
+
+    core_segment64_t *data_seg = (core_segment64_t *)lc;
+    data_seg->cmd = CORE_LC_SEGMENT_64;
+    data_seg->cmdsize = (uint32_t)(sizeof(*data_seg) + 2 * sizeof(core_section64_t));
+    memcpy(data_seg->segname, "__DATA", 6);
+    data_seg->vmaddr = 0x2000U;
+    data_seg->vmsize = 0x3000U;
+    data_seg->fileoff = 0x2000U;
+    data_seg->filesize = 0x2000U;
+    data_seg->nsects = 2;
+    core_section64_t *data_sec = (core_section64_t *)(data_seg + 1);
+    memcpy(data_sec[0].sectname, "__data", 6);
+    memcpy(data_sec[0].segname, "__DATA", 6);
+    data_sec[0].addr = 0x2000U;
+    data_sec[0].size = 0x1000U;
+    data_sec[0].offset = 0x2000U;
+    memcpy(data_sec[1].sectname, "__bss", 5);
+    memcpy(data_sec[1].segname, "__DATA", 6);
+    data_sec[1].addr = 0x4000U;
+    data_sec[1].size = 0x1000U;
+    data_sec[1].offset = 0;
+
+    uintptr_t base = (uintptr_t)img;
+    uintptr_t text_va = base + 0x1000U;
+    uintptr_t data_page = base + 0x2000U;
+    uintptr_t bss_page = base + 0x4000U;
+
+    uint32_t *code = (uint32_t *)(img + 0x1000U);
+    /* Pattern A (offset 0x1000): FaceTec ADRP+STR + ADRP+LDRB -> slot +0x10 */
+    code[0] = encode_adrp_test(8, text_va + 0, data_page);
+    code[1] = encode_str_uoff64_test(9, 8, 0x10U);
+    code[2] = encode_adrp_test(9, text_va + 8, bss_page);
+    code[3] = encode_ldrb_uoff_test(9, 9, 0x04U);
+
+    /* Pattern B (offset 0x1040): PureLive/EFR ADRP+ADD+STR + ADRP+ADD+LDRB -> slot +0x20 */
+    code[16] = encode_adrp_test(9, text_va + 64, data_page);
+    code[17] = encode_add_imm12_test(9, 9, 0x20U);
+    code[18] = encode_str_uoff64_test(8, 9, 0x0U);
+    code[19] = encode_adrp_test(8, text_va + 76, bss_page);
+    code[20] = encode_add_imm12_test(8, 8, 0x18U);
+    code[21] = encode_ldrb_uoff_test(8, 8, 0x0U);
+
+    /* Pattern C (offset 0x1080): negative control -> slot +0x30 points to non-spinlock fn */
+    code[32] = encode_adrp_test(8, text_va + 128, data_page);
+    code[33] = encode_str_uoff64_test(9, 8, 0x30U);
+    code[34] = encode_adrp_test(9, text_va + 136, bss_page);
+    code[35] = encode_ldrb_uoff_test(9, 9, 0x08U);
+
+    /* Spinlock init target A at +0x1200 */
+    uint32_t *fn_a = (uint32_t *)(img + 0x1200U);
+    fn_a[0] = 0xd10043ffU; /* sub sp, sp, #0x10 */
+    fn_a[4] = 0x085ffd0cU; /* ldaxrb w12, [x8] */
+    fn_a[5] = 0x080afd09U; /* stlxrb w10, w9, [x8] */
+
+    /* Spinlock init target B at +0x1300 */
+    uint32_t *fn_b = (uint32_t *)(img + 0x1300U);
+    fn_b[3] = 0x085ffc00U; /* ldaxrb w0, [x0] */
+    fn_b[4] = 0x0801fc00U; /* stlxrb w1, w0, [x0] */
+
+    /* Non-spinlock target C at +0x1400 (all NOPs -> must be ignored) */
+    uint32_t *fn_c = (uint32_t *)(img + 0x1400U);
+    for (int i = 0; i < 12; i++) fn_c[i] = 0xd503201fU;
+
+    uint64_t *slot_a = (uint64_t *)(img + 0x2010U);
+    uint64_t *slot_b = (uint64_t *)(img + 0x2020U);
+    uint64_t *slot_c = (uint64_t *)(img + 0x2030U);
+    *slot_a = (uint64_t)(uintptr_t)fn_a;
+    *slot_b = (uint64_t)(uintptr_t)fn_b;
+    *slot_c = (uint64_t)(uintptr_t)fn_c;
+
+    core_pl_watch_table_t tbl;
+    memset(&tbl, 0, sizeof(tbl));
+    assert(core_purelive_discover_slots(img, &tbl) == 2U);
+    assert(tbl.count == 2U);
+    assert(tbl.slots[0].slot_va == (uintptr_t)slot_a && tbl.slots[0].init_val == (uint64_t)(uintptr_t)fn_a);
+    assert(tbl.slots[1].slot_va == (uintptr_t)slot_b && tbl.slots[1].init_val == (uint64_t)(uintptr_t)fn_b);
+    /* Re-discovery deduplicates cleanly */
+    assert(core_purelive_discover_slots(img, &tbl) == 0U);
+    assert(tbl.count == 2U);
+
+    /* Simulate runtime tamper poisoning and verify restore */
+    *slot_a = (uint64_t)(uintptr_t)fn_c;
+    *slot_b = 0xdeadbeefULL;
+    *slot_c = 0xbadc0deULL;
+    assert(core_purelive_restore_slots(&tbl) == 2U);
+    assert(*slot_a == (uint64_t)(uintptr_t)fn_a);
+    assert(*slot_b == (uint64_t)(uintptr_t)fn_b);
+    assert(*slot_c == 0xbadc0deULL);
+    assert(core_purelive_restore_slots(&tbl) == 0U);
+
+    free(raw);
+}
+
 int main(void) {
     test_path_norm_and_mounts();
     test_sysctl_tracker();
@@ -755,6 +897,7 @@ int main(void) {
     test_promon_slot_finder();
     test_guard_sink_discovery();
     test_facetec_data_guard_and_xs_sanitizer();
+    test_universal_purelive_slot_discovery();
     puts("core-next unit tests: all assertions passed");
     return 0;
 }

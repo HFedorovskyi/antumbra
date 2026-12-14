@@ -29,6 +29,8 @@ static core_sysctl_tracker_t g_sysctl_tracker;
 static core_pointer_stealth_t g_ptr_stealth;
 static core_diag_ring_t g_diag_ring;
 static pthread_mutex_t g_state_lock = PTHREAD_MUTEX_INITIALIZER;
+static core_pl_watch_table_t g_pl_watch;
+static pthread_mutex_t g_pl_watch_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t g_dsc_svc_gadgets[64];
 static size_t g_dsc_svc_gadget_count = 0;
 static const void *g_self_mh = NULL;
@@ -93,14 +95,9 @@ static void resolve_dsc_svc_gadget(void) {
     log_ringf("dsc_svc_gadgets=%zu base=%p", g_dsc_svc_gadget_count, (const void *)p);
 }
 
-static void start_purelive_data_guard(void *mh, const char *path) {
+static void ensure_purelive_data_guard_timer(void) {
     static dispatch_once_t once;
-    static void *s_mh = NULL;
-    static char s_path[512];
-    if (!mh || !path) return;
     dispatch_once(&once, ^{
-        s_mh = mh;
-        strlcpy(s_path, path, sizeof(s_path));
         dispatch_source_t t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
                                                      dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0));
         if (!t) return;
@@ -108,11 +105,13 @@ static void start_purelive_data_guard(void *mh, const char *path) {
                                   40 * NSEC_PER_MSEC, 10 * NSEC_PER_MSEC);
         static size_t s_total_restored = 0;
         dispatch_source_set_event_handler(t, ^{
-            size_t r = core_purelive_apply_data(s_mh, s_path);
+            pthread_mutex_lock(&g_pl_watch_lock);
+            size_t r = core_purelive_restore_slots(&g_pl_watch);
+            pthread_mutex_unlock(&g_pl_watch_lock);
             if (r > 0) {
                 size_t prev = __atomic_fetch_add(&s_total_restored, r, __ATOMIC_RELAXED);
                 if (prev == 0) {
-                    log_ringf("purelive_data_restored=%zu path=%s", r, s_path);
+                    log_ringf("purelive_data_restored=%zu total_prev=%zu", r, prev);
                 }
             }
         });
@@ -120,6 +119,59 @@ static void start_purelive_data_guard(void *mh, const char *path) {
         /* Keep source alive intentionally for process lifetime (singleton guard). */
         CFRetain((__bridge CFTypeRef)t);
     });
+}
+
+static size_t register_purelive_watch_slots(const struct mach_header *mh,
+                                            const core_pl_image_desc_t *pl_desc) {
+    core_pl_watch_table_t discovered;
+    memset(&discovered, 0, sizeof(discovered));
+    size_t n = core_purelive_discover_slots(mh, &discovered);
+
+    if (pl_desc && pl_desc->data_patches && pl_desc->data_patch_count > 0 &&
+        discovered.count < CORE_PL_MAX_WATCH_SLOTS) {
+        uintptr_t base = (uintptr_t)mh;
+        for (size_t i = 0; i < pl_desc->data_patch_count; i++) {
+            uintptr_t slot_va = base + (uintptr_t)pl_desc->data_patches[i].slot_offset;
+            uint64_t good = (uint64_t)base + (uint64_t)pl_desc->data_patches[i].good_target_offset;
+            bool exists = false;
+            for (size_t j = 0; j < discovered.count; j++) {
+                if (discovered.slots[j].slot_va == slot_va) {
+                    exists = true;
+                    break;
+                }
+            }
+            if (!exists && discovered.count < CORE_PL_MAX_WATCH_SLOTS) {
+                discovered.slots[discovered.count].slot_va = slot_va;
+                discovered.slots[discovered.count].init_val = good;
+                discovered.count++;
+                n++;
+            }
+        }
+    }
+    if (discovered.count == 0) return 0;
+
+    size_t added = 0;
+    pthread_mutex_lock(&g_pl_watch_lock);
+    for (size_t i = 0; i < discovered.count; i++) {
+        uintptr_t slot_va = discovered.slots[i].slot_va;
+        bool exists = false;
+        for (size_t j = 0; j < g_pl_watch.count; j++) {
+            if (g_pl_watch.slots[j].slot_va == slot_va) {
+                exists = true;
+                break;
+            }
+        }
+        if (!exists && g_pl_watch.count < CORE_PL_MAX_WATCH_SLOTS) {
+            g_pl_watch.slots[g_pl_watch.count++] = discovered.slots[i];
+            added++;
+        }
+    }
+    pthread_mutex_unlock(&g_pl_watch_lock);
+
+    if (added > 0 || n > 0) {
+        ensure_purelive_data_guard_timer();
+    }
+    return added;
 }
 
 static void inspect_loaded_image(const struct mach_header *mh, intptr_t slide) {
@@ -142,11 +194,15 @@ static void inspect_loaded_image(const struct mach_header *mh, intptr_t slide) {
     }
 
     const core_pl_image_desc_t *pl_desc = core_purelive_match(mh, path);
-    if (pl_desc != NULL && pl_desc->data_patch_count > 0 && g_profile.mode >= CORE_MODE_STANDARD) {
-        start_purelive_data_guard((void *)mh, path);
+    size_t dyn_slots = 0;
+    if (g_profile.mode >= CORE_MODE_STANDARD) {
+        dyn_slots = register_purelive_watch_slots(mh, pl_desc);
+        if (dyn_slots > 0) {
+            log_ringf("purelive_dynamic_slots=%zu base=%p path=%s", dyn_slots, (const void *)mh, path ? path : "?");
+        }
     }
     if (g_profile.adapter_purelive && pl_desc != NULL) {
-        size_t n = core_purelive_apply((void *)mh, path, &g_vm_guard);
+        size_t n = (pl_desc->patch_count > 0) ? core_purelive_apply((void *)mh, path, &g_vm_guard) : 0;
         g_process_svc_guard = true;
         size_t unpatched = core_svc_unpatch_all();
         log_ringf("purelive_applied=%zu unpatched=%zu path=%s", n, unpatched, path ? path : "?");
@@ -172,6 +228,7 @@ static void inspect_loaded_image(const struct mach_header *mh, intptr_t slide) {
     }
 
     bool skip_svc = g_process_svc_guard || core_purelive_should_skip_svc(mh, path) ||
+                    (dyn_slots > 0 && !(pl_desc && pl_desc->patch_count > 0)) ||
                     core_svc_has_promon_target() ||
                     is_oz_sdk ||
                     (access("/tmp/cn_skip_svc_patch", F_OK) == 0) ||

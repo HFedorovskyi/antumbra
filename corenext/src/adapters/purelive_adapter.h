@@ -55,4 +55,30 @@ size_t core_purelive_apply(void *mh, const char *path, core_vm_guard_t *guard);
  */
 size_t core_purelive_apply_data(void *mh, const char *path);
 
+#define CORE_PL_MAX_WATCH_SLOTS 128
+
+typedef struct {
+    uintptr_t slot_va;
+    uint64_t init_val;
+} core_pl_watch_slot_t;
+
+typedef struct {
+    core_pl_watch_slot_t slots[CORE_PL_MAX_WATCH_SLOTS];
+    size_t count;
+} core_pl_watch_table_t;
+
+/**
+ * Scan a loaded Mach-O image for anti-tamper __DATA.__data function-pointer
+ * slots (written via ADRP+[ADD]+STR followed by ADRP+[ADD]+LDRB into __bss/__common)
+ * whose load-time target begins with an ARM64 ldaxrb/stlxrb atomic init guard.
+ * Appends newly discovered slots to `table` and returns the count added.
+ */
+size_t core_purelive_discover_slots(const void *mh, core_pl_watch_table_t *table);
+
+/**
+ * Check all slots registered in `table` and restore any modified slot back to
+ * its load-time `init_val` without modifying __TEXT. Returns slots restored.
+ */
+size_t core_purelive_restore_slots(core_pl_watch_table_t *table);
+
 #endif

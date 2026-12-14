@@ -190,3 +190,216 @@ size_t core_purelive_apply_data(void *mh, const char *path) {
     }
     return restored;
 }
+
+static bool pl_decode_adrp(uint32_t w, uint64_t pc, uint32_t *out_rd, uint64_t *out_page) {
+    if ((w & 0x9f000000U) != 0x90000000U) return false;
+    uint32_t rd = w & 0x1fU;
+    if (rd == 31U) return false;
+    uint64_t immlo = (uint64_t)((w >> 29) & 3U);
+    uint64_t immhi = (uint64_t)((w >> 5) & 0x7ffffU);
+    int64_t imm = (int64_t)((immhi << 2) | immlo);
+    if (imm & (1LL << 20)) imm -= (1LL << 21);
+    *out_rd = rd;
+    *out_page = (uint64_t)((int64_t)(pc & ~0xfffULL) + (imm << 12));
+    return true;
+}
+
+static bool pl_decode_add_imm12(uint32_t w, uint32_t *out_rd, uint32_t *out_rn, uint64_t *out_imm) {
+    if ((w & 0xff800000U) != 0x91000000U) return false;
+    uint64_t imm12 = (uint64_t)((w >> 10) & 0xfffU);
+    if ((w >> 22) & 1U) imm12 <<= 12;
+    *out_rd = w & 0x1fU;
+    *out_rn = (w >> 5) & 0x1fU;
+    *out_imm = imm12;
+    return true;
+}
+
+static bool pl_resolve_slot_store(const uint32_t *words, size_t nwords, size_t idx,
+                                  uintptr_t text_start, uintptr_t data_start, uintptr_t data_end,
+                                  size_t *out_next_idx, uintptr_t *out_slot_va) {
+    uint32_t base_reg = 0;
+    uint64_t page = 0;
+    uint64_t pc0 = (uint64_t)(text_start + idx * 4U);
+    if (!pl_decode_adrp(words[idx], pc0, &base_reg, &page)) return false;
+    if (page + 0x1000ULL <= (uint64_t)data_start || page >= (uint64_t)data_end) return false;
+
+    for (size_t j = 1; j <= 2 && idx + j < nwords; j++) {
+        uint32_t wj = words[idx + j];
+        if ((wj & 0xffc00000U) == 0xf9000000U && ((wj >> 5) & 0x1fU) == base_reg) {
+            uint64_t va = page + ((uint64_t)((wj >> 10) & 0xfffU) << 3);
+            if (va >= (uint64_t)data_start && va + 8ULL <= (uint64_t)data_end && (va & 7ULL) == 0) {
+                *out_next_idx = idx + j + 1U;
+                *out_slot_va = (uintptr_t)va;
+                return true;
+            }
+            return false;
+        }
+        uint32_t add_rd = 0, add_rn = 0;
+        uint64_t add_imm = 0;
+        if (j == 1 && pl_decode_add_imm12(wj, &add_rd, &add_rn, &add_imm) &&
+            add_rn == base_reg && add_rd < 31U && idx + 2 < nwords) {
+            uint32_t w2 = words[idx + 2];
+            if ((w2 & 0xffc00000U) == 0xf9000000U && ((w2 >> 5) & 0x1fU) == add_rd) {
+                uint64_t va = page + add_imm + ((uint64_t)((w2 >> 10) & 0xfffU) << 3);
+                if (va >= (uint64_t)data_start && va + 8ULL <= (uint64_t)data_end && (va & 7ULL) == 0) {
+                    *out_next_idx = idx + 3U;
+                    *out_slot_va = (uintptr_t)va;
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+    return false;
+}
+
+static bool pl_has_following_bss_ldrb(const uint32_t *words, size_t nwords,
+                                      size_t start_idx, uintptr_t text_start,
+                                      uintptr_t bss_start, uintptr_t bss_end) {
+    size_t limit = start_idx + 4U;
+    if (limit > nwords) limit = nwords;
+    for (size_t k = start_idx; k + 1U < limit; k++) {
+        uint32_t base_reg = 0;
+        uint64_t page = 0;
+        uint64_t pck = (uint64_t)(text_start + k * 4U);
+        if (!pl_decode_adrp(words[k], pck, &base_reg, &page)) continue;
+        if (page + 0x1000ULL <= (uint64_t)bss_start || page >= (uint64_t)bss_end) continue;
+
+        for (size_t m = 1; m <= 2 && k + m < nwords; m++) {
+            uint32_t wm = words[k + m];
+            if ((wm & 0xffc00000U) == 0x39400000U && ((wm >> 5) & 0x1fU) == base_reg) {
+                uint64_t flag_va = page + (uint64_t)((wm >> 10) & 0xfffU);
+                if (flag_va >= (uint64_t)bss_start && flag_va < (uint64_t)bss_end) return true;
+            }
+            uint32_t add_rd = 0, add_rn = 0;
+            uint64_t add_imm = 0;
+            if (m == 1 && pl_decode_add_imm12(wm, &add_rd, &add_rn, &add_imm) &&
+                add_rn == base_reg && add_rd < 31U && k + 2 < nwords) {
+                uint32_t w2 = words[k + 2];
+                if ((w2 & 0xffc00000U) == 0x39400000U && ((w2 >> 5) & 0x1fU) == add_rd) {
+                    uint64_t flag_va = page + add_imm + (uint64_t)((w2 >> 10) & 0xfffU);
+                    if (flag_va >= (uint64_t)bss_start && flag_va < (uint64_t)bss_end) return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+static bool pl_target_is_spinlock_init(uint64_t raw_val, uintptr_t text_start, uintptr_t text_end) {
+    uintptr_t target = ((uintptr_t)raw_val >= text_start && (uintptr_t)raw_val < text_end)
+                           ? (uintptr_t)raw_val
+                           : core_strip_u64(raw_val);
+    if ((target & 3U) != 0 || target < text_start || text_end <= target ||
+        (text_end - target) < 48U) {
+        return false;
+    }
+    const uint32_t *fn = (const uint32_t *)target;
+    bool has_ldaxrb = false;
+    bool has_stlxrb = false;
+    for (size_t i = 0; i < 12; i++) {
+        uint32_t w = fn[i];
+        if ((w & 0xfffffc00U) == 0x085ffc00U) has_ldaxrb = true;
+        if ((w & 0xffe0fc00U) == 0x0800fc00U) has_stlxrb = true;
+        if (has_ldaxrb && has_stlxrb) return true;
+    }
+    return false;
+}
+
+static bool pl_watch_table_add(core_pl_watch_table_t *table, uintptr_t slot_va, uint64_t init_val) {
+    for (size_t i = 0; i < table->count; i++) {
+        if (table->slots[i].slot_va == slot_va) return false;
+    }
+    if (table->count >= CORE_PL_MAX_WATCH_SLOTS) return false;
+    table->slots[table->count].slot_va = slot_va;
+    table->slots[table->count].init_val = init_val;
+    table->count++;
+    return true;
+}
+
+size_t core_purelive_discover_slots(const void *mh, core_pl_watch_table_t *table) {
+    if (!mh || !table) return 0;
+
+    core_rebind_image_t img;
+    core_rebind_parse_image(&img, mh);
+    if (img.nseg == 0) return 0;
+
+    uintptr_t text_start = 0, text_end = 0;
+    uintptr_t data_start = 0, data_end = 0;
+    uintptr_t bss_start = 0, bss_end = 0;
+
+    for (uint32_t i = 0; i < img.nseg; i++) {
+        const core_segment64_t *seg = img.seg[i];
+        if (seg->cmdsize < sizeof(*seg) ||
+            seg->nsects > (seg->cmdsize - sizeof(*seg)) / sizeof(core_section64_t)) {
+            continue;
+        }
+        const core_section64_t *sec = (const core_section64_t *)((const uint8_t *)seg + sizeof(*seg));
+        for (uint32_t si = 0; si < seg->nsects; si++) {
+            if (sec[si].size == 0) continue;
+            uintptr_t s_start = (uintptr_t)((intptr_t)sec[si].addr + (intptr_t)img.slide);
+            uintptr_t s_end = s_start + (uintptr_t)sec[si].size;
+            if (s_end <= s_start) continue;
+            if (strncmp(sec[si].segname, "__TEXT", 6) == 0 &&
+                strncmp(sec[si].sectname, "__text", 6) == 0) {
+                text_start = s_start;
+                text_end = s_end;
+            } else if (strncmp(sec[si].segname, "__DATA", 6) == 0 &&
+                       strncmp(sec[si].sectname, "__data", 6) == 0) {
+                data_start = s_start;
+                data_end = s_end;
+            } else if (strncmp(sec[si].segname, "__DATA", 6) == 0 &&
+                       (strncmp(sec[si].sectname, "__bss", 5) == 0 ||
+                        strncmp(sec[si].sectname, "__common", 8) == 0)) {
+                if (bss_start == 0 || s_start < bss_start) bss_start = s_start;
+                if (s_end > bss_end) bss_end = s_end;
+            }
+        }
+    }
+
+    if (text_end <= text_start || (text_end - text_start) > (192ULL * 1024ULL * 1024ULL) ||
+        data_end <= data_start + 8ULL || bss_end <= bss_start || (text_start & 3U) != 0) {
+        return 0;
+    }
+
+    const uint32_t *words = (const uint32_t *)text_start;
+    size_t nwords = (text_end - text_start) / 4U;
+    if (nwords < 6U) return 0;
+
+    size_t added = 0;
+    for (size_t idx = 0; idx + 5U < nwords; idx++) {
+        size_t next_idx = 0;
+        uintptr_t slot_va = 0;
+        if (!pl_resolve_slot_store(words, nwords, idx, text_start, data_start, data_end,
+                                   &next_idx, &slot_va)) {
+            continue;
+        }
+        if (!pl_has_following_bss_ldrb(words, nwords, next_idx, text_start, bss_start, bss_end)) {
+            continue;
+        }
+        uint64_t raw_val = __atomic_load_n((const volatile uint64_t *)slot_va, __ATOMIC_ACQUIRE);
+        if (!pl_target_is_spinlock_init(raw_val, text_start, text_end)) {
+            continue;
+        }
+        if (pl_watch_table_add(table, slot_va, raw_val)) {
+            added++;
+        }
+    }
+    return added;
+}
+
+size_t core_purelive_restore_slots(core_pl_watch_table_t *table) {
+    if (!table) return 0;
+    size_t restored = 0;
+    for (size_t i = 0; i < table->count; i++) {
+        uintptr_t slot = table->slots[i].slot_va;
+        uint64_t good = table->slots[i].init_val;
+        if (!slot || (slot & 7U) != 0) continue;
+        uint64_t cur = __atomic_load_n((const volatile uint64_t *)slot, __ATOMIC_ACQUIRE);
+        if (cur != good) {
+            __atomic_store_n((volatile uint64_t *)slot, good, __ATOMIC_RELEASE);
+            restored++;
+        }
+    }
+    return restored;
+}
