@@ -91,6 +91,17 @@ bool core_purelive_find_slot(const core_pl_watch_table_t *table,
                              uint64_t *out_init_val);
 
 /**
+ * Reconstruct a full 64-bit address from a 32-bit truncated Mach exception
+ * fault address `fa32` by matching it against armed watchpoint `windows`.
+ * Returns true if a window matched, writing `out_full_va` and `out_win_idx`.
+ */
+bool core_purelive_match_window32(const core_pl_watch_window_t *windows,
+                                  size_t win_count,
+                                  uint32_t fa32,
+                                  uint64_t *out_full_va,
+                                  size_t *out_win_idx);
+
+/**
  * Scan a loaded Mach-O image for anti-tamper __DATA.__data function-pointer
  * slots (written via ADRP+[ADD]+STR followed by ADRP+[ADD]+LDRB into __bss/__common)
  * whose load-time target begins with an ARM64 ldaxrb/stlxrb atomic init guard.

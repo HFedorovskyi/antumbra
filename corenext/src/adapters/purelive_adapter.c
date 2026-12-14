@@ -524,3 +524,34 @@ bool core_purelive_find_slot(const core_pl_watch_table_t *table,
     }
     return false;
 }
+
+bool core_purelive_match_window32(const core_pl_watch_window_t *windows,
+                                  size_t win_count,
+                                  uint32_t fa32,
+                                  uint64_t *out_full_va,
+                                  size_t *out_win_idx) {
+    if (!windows || win_count == 0) return false;
+    size_t limit = win_count < CORE_PL_MAX_WATCH_WINDOWS ? win_count : CORE_PL_MAX_WATCH_WINDOWS;
+    for (size_t i = 0; i < limit; i++) {
+        uint64_t wbase = (uint64_t)windows[i].base;
+        uint32_t mb = windows[i].mask_bits;
+        if (mb >= 32U) continue;
+        uint32_t span_mask = (1U << mb) - 1U;
+        if ((fa32 & ~span_mask) == ((uint32_t)wbase & ~span_mask)) {
+            if (out_full_va) *out_full_va = (wbase & ~0xffffffffULL) | (uint64_t)fa32;
+            if (out_win_idx) *out_win_idx = i;
+            return true;
+        }
+    }
+    /* Fallback for a multi-byte store straddling up to 16 bytes before a window base. */
+    for (size_t i = 0; i < limit; i++) {
+        uint64_t wbase = (uint64_t)windows[i].base;
+        uint32_t wb32 = (uint32_t)wbase;
+        if (wb32 >= fa32 && (wb32 - fa32) <= 16U) {
+            if (out_full_va) *out_full_va = wbase - (uint64_t)(wb32 - fa32);
+            if (out_win_idx) *out_win_idx = i;
+            return true;
+        }
+    }
+    return false;
+}

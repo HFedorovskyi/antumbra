@@ -916,6 +916,21 @@ static void test_purelive_watch_windows(void) {
     assert(core_purelive_find_slot(&tbl, 0x10077cdf4ULL, &val) && val == 0x10004af3cULL + 13ULL * 0x10ULL);
     assert(!core_purelive_find_slot(&tbl, 0x10077cd80ULL, &val));
     assert(!core_purelive_find_slot(&tbl, 0x10077cdf8ULL, &val));
+
+    /* Verify 32-bit truncated Mach exception code[1] reconstruction (both bit31=0 and bit31=1). */
+    core_pl_watch_window_t w32[2] = {
+        { (uintptr_t)0x10de10d80ULL, 5U },
+        { (uintptr_t)0x18de10dc0ULL, 6U },
+    };
+    uint64_t full = 0;
+    size_t widx = 99U;
+    assert(core_purelive_match_window32(w32, 2U, 0x0de10d90U, &full, &widx));
+    assert(full == 0x10de10d90ULL && widx == 0U);
+    assert(core_purelive_match_window32(w32, 2U, 0x8de10df0U, &full, &widx));
+    assert(full == 0x18de10df0ULL && widx == 1U);
+    assert(core_purelive_match_window32(w32, 2U, 0x0de10d78U, &full, &widx));
+    assert(full == 0x10de10d78ULL && widx == 0U);
+    assert(!core_purelive_match_window32(w32, 2U, 0x12345678U, &full, &widx));
 }
 
 int main(void) {

@@ -1066,6 +1066,13 @@ static void hw_fill_debug_state(arm_debug_state64_t *dbg, size_t *out_cnt,
     if (out_cnt) *out_cnt = cnt;
 }
 
+static void hw_clear_self_debug_state(void) {
+    arm_debug_state64_t zero;
+    memset(&zero, 0, sizeof(zero));
+    (void)thread_set_state(mach_thread_self(), ARM_DEBUG_STATE64,
+                           (thread_state_t)&zero, ARM_DEBUG_STATE64_COUNT);
+}
+
 static void hw_arm_all_threads(bool log_first) {
     size_t cnt = atomic_load_explicit(&g_hw_bp_count, memory_order_acquire);
     uintptr_t ws = atomic_load_explicit(&g_promon_watch_slot, memory_order_acquire);
@@ -1081,6 +1088,15 @@ static void hw_arm_all_threads(bool log_first) {
 
     kern_return_t tsk_kr = task_set_state(mach_task_self(), ARM_DEBUG_STATE64,
                                           (thread_state_t)&dbg, ARM_DEBUG_STATE64_COUNT);
+    if (tsk_kr != KERN_SUCCESS && cnt > 4) {
+        arm_debug_state64_t dbg4 = dbg;
+        for (size_t k = 4; k < cnt; k++) {
+            dbg4.__bvr[k] = 0;
+            dbg4.__bcr[k] = 0;
+        }
+        tsk_kr = task_set_state(mach_task_self(), ARM_DEBUG_STATE64,
+                                (thread_state_t)&dbg4, ARM_DEBUG_STATE64_COUNT);
+    }
     int ok = 0;
     uint64_t rb_bvr0 = 0, rb_bcr0 = 0;
     size_t armed_slots = cnt;
@@ -1125,6 +1141,7 @@ static void hw_arm_all_threads(bool log_first) {
 static void *oz_watch_thread(void *arg) {
     (void)arg;
     atomic_store_explicit(&g_oz_watch_mth, pthread_mach_thread_np(pthread_self()), memory_order_release);
+    hw_clear_self_debug_state();
     mach_port_t port = atomic_load_explicit(&g_oz_exc_port, memory_order_acquire);
     if (port == MACH_PORT_NULL) return NULL;
 
@@ -1305,19 +1322,44 @@ static kern_return_t oz_handle_exc(exception_type_t type, mach_port_t thread,
             bool is_brk = ((insn & 0xffe0001fU) == 0xd4200000U);
             bool da_trap = (code && code_cnt >= 1 && (uint32_t)code[0] == 0x102U);
             if (!is_brk && da_trap) {
-                uint64_t fa = (code_cnt >= 2) ? (uint64_t)code[1] : (uint64_t)ws;
-                uintptr_t cand = extract_store_val_x(st, insn);
-                bool is_promon = (ws != 0 && fa != 0 &&
-                                  (fa & ~7ULL) == ((uint64_t)ws & ~7ULL));
+                /* exception_raise_state_identity (2403) truncates code[1] to 32-bit integer_t. */
+                uint32_t fa32 = (code_cnt >= 2) ? (uint32_t)code[1] : (uint32_t)ws;
+                uint64_t fa = 0;
+                bool is_promon = false;
+                size_t hit_widx = SIZE_MAX;
+                size_t pl_base_widx = 0;
 
-                if (!is_promon && wcnt > 0 && fa >= 0x100000000ULL) {
+                if (ws != 0) {
+                    if (code_cnt < 2 || (fa32 & ~7U) == ((uint32_t)ws & ~7U)) {
+                        fa = ((uint64_t)ws & ~0xffffffffULL) | (uint64_t)fa32;
+                        is_promon = true;
+                        hit_widx = 0;
+                    }
+                    pl_base_widx = 1;
+                }
+
+                if (!is_promon && wcnt > 0) {
+                    size_t pl_k = SIZE_MAX;
+                    if (core_purelive_match_window32(g_pl_windows, wcnt, fa32, &fa, &pl_k)) {
+                        size_t candidate_widx = pl_base_widx + pl_k;
+                        if (candidate_widx < CORE_PL_MAX_WATCH_WINDOWS) {
+                            hit_widx = candidate_widx;
+                        }
+                    }
+                }
+
+                uintptr_t cand = extract_store_val_x(st, insn);
+
+                if (!is_promon && wcnt > 0 && fa != 0) {
                     uint64_t good_val = 0;
                     bool is_pl_slot = false;
                     while (atomic_flag_test_and_set_explicit(&g_pl_hw_lock, memory_order_acquire)) {}
                     is_pl_slot = core_purelive_find_slot(&g_pl_hw_table, (uintptr_t)fa, &good_val);
                     atomic_flag_clear_explicit(&g_pl_hw_lock, memory_order_release);
 
-                    if (is_pl_slot && cand != (uintptr_t)good_val) {
+                    if (is_pl_slot &&
+                        cand != (uintptr_t)good_val &&
+                        cand != (uintptr_t)core_strip_u64(good_val)) {
                         /* Keep anti-tamper __DATA slot untouched synchronously (skip overwrite). */
                         oz_set_pc(st, pc + 4);
                         return KERN_SUCCESS;
@@ -1338,10 +1380,16 @@ static kern_return_t oz_handle_exc(exception_type_t type, mach_port_t thread,
                     }
                 }
 
-                /* Disarm watchpoints momentarily to step an allowed write, then re-arm. */
+                /* Disarm only the matching watchpoint window momentarily to step an allowed write. */
                 arm_debug_state64_t dbg;
                 size_t ncnt = 0;
-                hw_fill_debug_state(&dbg, &ncnt, false);
+                if (hit_widx < CORE_PL_MAX_WATCH_WINDOWS) {
+                    hw_fill_debug_state(&dbg, &ncnt, true);
+                    dbg.__wvr[hit_widx] = 0;
+                    dbg.__wcr[hit_widx] = 0;
+                } else {
+                    hw_fill_debug_state(&dbg, &ncnt, false);
+                }
                 if (thread != MACH_PORT_NULL &&
                     thread_set_state(thread, ARM_DEBUG_STATE64,
                                      (thread_state_t)&dbg, ARM_DEBUG_STATE64_COUNT) == KERN_SUCCESS) {
@@ -1362,6 +1410,7 @@ static kern_return_t oz_handle_exc(exception_type_t type, mach_port_t thread,
 static void *oz_exc_recv_thread(void *arg) {
     (void)arg;
     atomic_store_explicit(&g_oz_recv_mth, pthread_mach_thread_np(pthread_self()), memory_order_release);
+    hw_clear_self_debug_state();
     static __Request__exception_raise_state_identity_t req;
     static __Reply__exception_raise_state_identity_t rep;
     mach_port_t port = atomic_load_explicit(&g_oz_exc_port, memory_order_acquire);
@@ -1414,10 +1463,10 @@ static void *oz_exc_recv_thread(void *arg) {
         if (g_oz_need_rearm && g_oz_rearm_thread != MACH_PORT_NULL) {
             size_t slot = g_oz_rearm_slot;
             uintptr_t site = (slot < CORE_MAX_HW_BPS) ? g_hw_bps[slot].addr : g_oz_rearm_pc;
-            for (int i = 0; i < 40; i++) {
+            for (int i = 0; i < 60; i++) {
                 arm_thread_state64_t ts;
                 mach_msg_type_number_t sc = ARM_THREAD_STATE64_COUNT;
-                usleep(50);
+                usleep(15);
                 memset(&ts, 0, sizeof(ts));
                 if (thread_get_state(g_oz_rearm_thread, ARM_THREAD_STATE64, (thread_state_t)&ts, &sc) != KERN_SUCCESS ||
                     (site != 0 && (uintptr_t)arm_thread_state64_get_pc(ts) != site)) {
@@ -1471,6 +1520,9 @@ static void hw_arm_single_thread(thread_act_t th) {
     uintptr_t ws = atomic_load_explicit(&g_promon_watch_slot, memory_order_acquire);
     size_t wcnt = atomic_load_explicit(&g_pl_win_count, memory_order_acquire);
     if ((cnt == 0 && ws == 0 && wcnt == 0) || th == MACH_PORT_NULL) return;
+    mach_port_t rmth = atomic_load_explicit(&g_oz_recv_mth, memory_order_acquire);
+    mach_port_t wmth = atomic_load_explicit(&g_oz_watch_mth, memory_order_acquire);
+    if (th == rmth || th == wmth) return;
 
     arm_debug_state64_t dbg;
     hw_fill_debug_state(&dbg, &cnt, true);
@@ -1529,9 +1581,13 @@ static kern_return_t hw_ensure_started(void) {
         pthread_attr_t attr;
         if (pthread_attr_init(&attr) == 0) {
             pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-            pthread_t th1, th2;
-            pthread_create(&th1, &attr, oz_exc_recv_thread, NULL);
-            pthread_create(&th2, &attr, oz_watch_thread, NULL);
+            pthread_t th1 = NULL, th2 = NULL;
+            if (pthread_create(&th1, &attr, oz_exc_recv_thread, NULL) == 0) {
+                atomic_store_explicit(&g_oz_recv_mth, pthread_mach_thread_np(th1), memory_order_release);
+            }
+            if (pthread_create(&th2, &attr, oz_watch_thread, NULL) == 0) {
+                atomic_store_explicit(&g_oz_watch_mth, pthread_mach_thread_np(th2), memory_order_release);
+            }
             pthread_attr_destroy(&attr);
         }
     }

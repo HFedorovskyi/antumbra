@@ -1880,7 +1880,7 @@ static NSBundle *antumbra_prefs_bundle(void) {
 static NSString *root_bundle_version(void) {
     NSBundle *b = antumbra_prefs_bundle();
     NSString *v = [b objectForInfoDictionaryKey:NSSTR("CFBundleShortVersionString")];
-    return (v && v.length > 0) ? v : NSSTR("5.1.11");
+    return (v && v.length > 0) ? v : NSSTR("5.1.12");
 }
 
 static UIView *root_build_or_update_hero(id self) {
