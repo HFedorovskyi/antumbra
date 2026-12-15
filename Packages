@@ -59,6 +59,26 @@ Author: HRYHORII FEDOROVSKYI, opa334 (Dopamine systemhook base)
 Name: Antumbra
 
 Package: me.fedorovskyi.antumbra
+Version: 5.1.13
+Architecture: iphoneos-arm64
+Maintainer: HRYHORII FEDOROVSKYI <h.fedorovskyi@outlook.com>
+Pre-Depends: dpkg
+Depends: firmware (>= 15.0)
+Recommends: preferenceloader
+Conflicts: me.jjolano.shadow, me.jjolano.shadow.beta, me.jjolano.shadow.legacy, me.fedorovskyi.shadow, me.fedorovskyi.shadow.legacy
+Replaces: me.jjolano.shadow, me.jjolano.shadow.beta, me.jjolano.shadow.legacy, me.fedorovskyi.shadow, me.fedorovskyi.shadow.legacy
+Provides: me.jjolano.shadow
+Filename: debs/me.fedorovskyi.antumbra_5.1.13_iphoneos-arm64.deb
+Size: 203736
+MD5sum: 84486240facc83aa1c519810f8a9c402
+SHA1: 5aa734f40030d14105afac8630cb9a7b58601b86
+SHA256: 0c7c46740b6884db0c3c8ec9bfcdfb50cefd275c51f0ec2f5f68feb5e8c7fcda
+Section: System
+Description: Universal stealth jailbreak-detection bypass powered by CoreNext and Dopamine systemhook Stealth-Shim (iOS 15-18 rootless).
+Author: HRYHORII FEDOROVSKYI, opa334 (Dopamine systemhook base)
+Name: Antumbra
+
+Package: me.fedorovskyi.antumbra
 Version: 5.1.6
 Architecture: iphoneos-arm64
 Maintainer: HRYHORII FEDOROVSKYI <h.fedorovskyi@outlook.com>
