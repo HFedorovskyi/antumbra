@@ -968,7 +968,9 @@ enum {
     CORE_HW_KIND_OZ = 1,
     CORE_HW_KIND_SVC = 2,
     CORE_HW_KIND_LOG = 3,
+    CORE_HW_KIND_EXC_GUARD = 4,
 };
+static _Atomic uintptr_t g_tswep_addr = 0;
 typedef struct {
     uintptr_t addr;
     int kind;
@@ -1300,6 +1302,28 @@ static kern_return_t oz_handle_exc(exception_type_t type, mach_port_t thread,
                         return KERN_SUCCESS;
                     }
                 }
+            } else if (kind == CORE_HW_KIND_EXC_GUARD) {
+                mach_port_t ozp = atomic_load_explicit(&g_oz_exc_port, memory_order_acquire);
+                if ((mach_port_t)st->__x[0] == mach_task_self() &&
+                    (st->__x[1] & (uint64_t)EXC_MASK_BREAKPOINT) != 0 &&
+                    (mach_port_t)st->__x[2] != ozp) {
+                    uint64_t orig_mask = st->__x[1];
+                    uint64_t filtered = orig_mask & ~(uint64_t)EXC_MASK_BREAKPOINT;
+                    svc_logf("OZ_EXCGUARD pc=%#llx lr=%#llx mask=%#llx->%#llx",
+                             (unsigned long long)pc,
+                             (unsigned long long)arm_thread_state64_get_lr(*st),
+                             (unsigned long long)orig_mask, (unsigned long long)filtered);
+                    if (filtered == 0) {
+                        uintptr_t tswep_va = atomic_load_explicit(&g_tswep_addr, memory_order_acquire);
+                        if (tswep_va != 0 && pc == tswep_va && st->__x[6] >= 0x100000000ULL) {
+                            *(volatile uint32_t *)(uintptr_t)st->__x[6] = 0;
+                        }
+                        st->__x[0] = (uint64_t)KERN_SUCCESS;
+                        oz_set_pc(st, (uintptr_t)arm_thread_state64_get_lr(*st));
+                        return KERN_SUCCESS;
+                    }
+                    st->__x[1] = filtered;
+                }
             }
             /* Step past this non-forged site by disarming slot hit_idx briefly. */
             arm_debug_state64_t dbg;
@@ -1607,7 +1631,9 @@ static bool hw_add_site(uintptr_t addr, int kind) {
         }
     }
     if (cnt >= CORE_MAX_HW_BPS) {
-        if (kind == CORE_HW_KIND_SVC && g_hw_bps[cnt - 1].kind == CORE_HW_KIND_LOG) {
+        if (kind == CORE_HW_KIND_SVC &&
+            (g_hw_bps[cnt - 1].kind == CORE_HW_KIND_LOG ||
+             g_hw_bps[cnt - 1].kind == CORE_HW_KIND_EXC_GUARD)) {
             cnt--;
         } else {
             atomic_flag_clear_explicit(&s_bp_lock, memory_order_release);
@@ -1841,6 +1867,13 @@ void core_svc_arm_promon_hw(const void *mh, const char *path) {
         uintptr_t cur = (uintptr_t)core_strip_u64(*(const uint64_t *)found_slot);
         if (cur != 0 && insn_is_svc_ret(cur)) {
             hw_add_site(cur, CORE_HW_KIND_SVC);
+        }
+        uintptr_t tsep = (uintptr_t)core_strip_ptr((const void *)task_set_exception_ports);
+        uintptr_t tswep = (uintptr_t)core_strip_ptr((const void *)task_swap_exception_ports);
+        if (tsep != 0) hw_add_site(tsep, CORE_HW_KIND_EXC_GUARD);
+        if (tswep != 0) {
+            atomic_store_explicit(&g_tswep_addr, tswep, memory_order_release);
+            hw_add_site(tswep, CORE_HW_KIND_EXC_GUARD);
         }
         kern_return_t kr = hw_ensure_started();
         hw_arm_all_threads(true);
