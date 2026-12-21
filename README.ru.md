@@ -71,6 +71,6 @@ Antumbra — твик для iOS, который меняет то, как пр�
 
 ## Авторы
 
-Автор проекта — Hryhorii Fedorovskyi. В основе версий 4.x лежал **Shadow** от jjolano. В версиях 5.x используются компоненты **Dopamine** от Lars Fröder (opa334).
+Автор проекта — Hryhorii Fedorovskyi. В версиях 5.x используются компоненты `systemhook` и `litehook` из **Dopamine** от Lars Fröder (opa334).
 
 [Лицензия BSD 3-Clause](LICENSE) &nbsp; · &nbsp; [Авторы компонентов и лицензия MIT](NOTICE)

@@ -71,6 +71,6 @@ Include your iPhone model, iOS version and installed Antumbra version with the s
 
 ## Credits
 
-Hryhorii Fedorovskyi maintains Antumbra. The 4.x series was based on **Shadow** by jjolano. The 5.x series includes components from **Dopamine** by Lars Fröder (opa334).
+Hryhorii Fedorovskyi develops and maintains Antumbra. The 5.x series includes `systemhook` and `litehook` components from **Dopamine** by Lars Fröder (opa334).
 
 [BSD 3-Clause](LICENSE) &nbsp; · &nbsp; [Component credits and MIT license](NOTICE)

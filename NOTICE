@@ -1,30 +1,31 @@
-Antumbra 5.0 (CoreNext + Dopamine Stealth-Shim)
+Antumbra 5.x (CoreNext + Dopamine Stealth-Shim)
 =============================================
 
-This repository ships Antumbra (`me.fedorovskyi.antumbra`), a next-generation
-stealth jailbreak-detection bypass built around two components:
+This repository ships Antumbra (`me.fedorovskyi.antumbra`), a stealth
+jailbreak-detection bypass built around two main components:
 
-1. `CoreNext` (`corenext/`)
-   Copyright (c) 2026 HRYHORII FEDOROVSKYI.
+1. `CoreNext` (`corenext/`), `AntumbraPrefs` (`prefs/`), and packaging (`packaging/`)
+   Copyright (c) 2026 Hryhorii Fedorovskyi.
    Distributed under the BSD 3-Clause License (see LICENSE).
 
 2. `systemhook-shim` (`systemhook-shim/`)
-   Modified from Dopamine's `BaseBin/systemhook`, `libjailbreak`, and `litehook`
-   components:
-   Copyright (c) 2023-2024 Lars Fröder (opa334).
+   Adapted from Dopamine's `BaseBin/systemhook`, `libjailbreak`, `ChOma` headers,
+   and `litehook` components:
+   Copyright (c) 2022-2024 Lars Fröder (opa334).
    Distributed under the MIT License (included below).
 
-The Antumbra name, legacy Shadow compatibility identifiers (`Provides`/
-`Replaces`/`Conflicts` against `me.jjolano.shadow` on the `4.x` series), and
-historical Shadow fork (`v4.1.1` tag / `v4-shadow` branch) are rooted in
-Shadow © 2023 jjolano (BSD 3-Clause).
+3. Apple Open-Source SDK Header Definitions (`systemhook-shim/deps/include/`)
+   Contains minimal header definitions derived from Apple open-source releases
+   (XNU / dyld / Libc / OpenBSM / libdispatch), distributed under their
+   respective upstream licenses (`APSL 2.0`, `Apache 2.0`, and `OpenBSM BSD`),
+   as preserved in the individual header files.
 
 --------------------------------------------------------------------------------
-Dopamine / systemhook MIT License Notice
+Dopamine / ChOma / litehook MIT License Notice
 --------------------------------------------------------------------------------
 MIT License
 
-Copyright (c) 2023-2024 Lars Fröder (opa334)
+Copyright (c) 2022-2024 Lars Fröder (opa334)
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -37,7 +38,7 @@ The above copyright notice and this permission notice shall be included in all
 copies or substantial portions of the Software.
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY AND
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
 FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
 AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
