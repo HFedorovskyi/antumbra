@@ -1,0 +1,19 @@
+Origin: Antumbra
+Label: Antumbra
+Suite: stable
+Version: 1.0
+Codename: ios
+Architectures: iphoneos-arm64
+Components: main
+Description: Antumbra Rootless Repository (iOS 15-18)
+Date: Mon, 21 Dec 2026 14:52:37 +0000
+MD5Sum:
+ ad2264668a4c28e75eee8329fde213ea              977 Packages
+ e742747c60b93593d93e7b4ff75aa08c              542 Packages.gz
+ fe8956183a3d0dc3af04629ac775cd48              620 Packages.bz2
+ b1da32fb54915f52671a879076118b8f              604 Packages.xz
+SHA256:
+ 129661e057ebea44c8f11be6148482fa4e8dadf94bb7621915db65ed2a758f86              977 Packages
+ 6db99d0e37f919258a32613c55361ca894e35f18512b93517ed3b6197a6447aa              542 Packages.gz
+ ba801ed8b88348f72b2d269d65bf2d2c6fa60882f60cb9cf8c12b4ac441f40a8              620 Packages.bz2
+ aa3431a1f4c5514d4c58af8c363431b23d96b9eefd1590d492b5bac8c168bb59              604 Packages.xz
