@@ -67,7 +67,43 @@ static size_t g_static_arena_used = 0;
 
 extern void core_next_flush_diag_now(void);
 
-#define CORE_NEAR_ARENAS_MAX 8
+static uintptr_t g_adv_sites[64];
+static size_t g_adv_total = 0;
+static _Atomic size_t g_adv_cursor = 0;
+static _Atomic bool g_adv_active = false;
+static uintptr_t g_adv_base = 0;
+static _Atomic uintptr_t g_selfcheck_mh = 0;
+static _Atomic uintptr_t g_selfcheck_end = 0;
+static uintptr_t g_hw_retired[64];
+static _Atomic size_t g_hw_retired_cnt = 0;
+
+static void hw_record_retired(uintptr_t site) {
+    if (!site) return;
+    size_t n = atomic_load_explicit(&g_hw_retired_cnt, memory_order_relaxed);
+    for (size_t i = 0; i < n && i < 64U; i++) {
+        if (g_hw_retired[i] == site) return;
+    }
+    if (n < 64U) {
+        g_hw_retired[n] = site;
+        atomic_store_explicit(&g_hw_retired_cnt, n + 1U, memory_order_release);
+    }
+}
+
+static bool hw_is_retired_site(uintptr_t site) {
+    size_t n = atomic_load_explicit(&g_hw_retired_cnt, memory_order_acquire);
+    if (n > 64U) n = 64U;
+    for (size_t i = 0; i < n; i++) {
+        if (g_hw_retired[i] == site) return true;
+    }
+    return false;
+}
+
+static exception_mask_t hw_task_exc_mask(void) {
+    return EXC_MASK_BREAKPOINT;
+}
+
+#define CORE_NEAR_ARENAS_MAX 16
+#define CORE_NEAR_ARENA_BYTES 0x8000U
 typedef struct {
     vm_address_t base;
     size_t size;
@@ -228,7 +264,7 @@ static uint64_t alloc_near_stub(uint64_t site_va) {
         }
     }
 
-    /* 3. Allocate a new 16KB page within +/-100MB of site_va */
+    /* 3. Allocate a new 32KB page pair within +/-104MB of site_va */
     if (g_near_arena_count < CORE_NEAR_ARENAS_MAX) {
         static const int64_t offsets[] = {
             -0x1000000LL, 0x1000000LL, -0x3000000LL, 0x3000000LL,
@@ -237,12 +273,12 @@ static uint64_t alloc_near_stub(uint64_t site_va) {
         uint64_t aligned_site = site_va & ~0x3fffULL;
         for (size_t oi = 0; oi < sizeof(offsets) / sizeof(offsets[0]); oi++) {
             vm_address_t cand = (vm_address_t)((int64_t)aligned_site + offsets[oi]);
-            if (vm_allocate(mach_task_self(), &cand, 0x4000, VM_FLAGS_FIXED) == KERN_SUCCESS) {
-                if (vm_protect(mach_task_self(), cand, 0x4000, FALSE,
+            if (vm_allocate(mach_task_self(), &cand, CORE_NEAR_ARENA_BYTES, VM_FLAGS_FIXED) == KERN_SUCCESS) {
+                if (vm_protect(mach_task_self(), cand, CORE_NEAR_ARENA_BYTES, FALSE,
                                VM_PROT_READ | VM_PROT_WRITE) == KERN_SUCCESS) {
                     core_near_arena_t *na = &g_near_arenas[g_near_arena_count++];
                     na->base = cand;
-                    na->size = 0x4000;
+                    na->size = CORE_NEAR_ARENA_BYTES;
                     na->used = 0;
                     uint64_t slot = (uint64_t)cand;
                     uint8_t stub[CORE_SVC_STUB_BYTES];
@@ -251,15 +287,15 @@ static uint64_t alloc_near_stub(uint64_t site_va) {
                         memcpy((void *)(uintptr_t)slot, stub, CORE_SVC_STUB_BYTES);
                         sys_icache_invalidate((void *)(uintptr_t)slot, CORE_SVC_STUB_BYTES);
                         na->used = CORE_SVC_STUB_BYTES;
-                        if (vm_protect(mach_task_self(), cand, 0x4000, FALSE,
+                        if (vm_protect(mach_task_self(), cand, CORE_NEAR_ARENA_BYTES, FALSE,
                                        VM_PROT_READ | VM_PROT_EXECUTE) == KERN_SUCCESS) {
                             return slot;
                         }
                     }
-                    vm_deallocate(mach_task_self(), cand, 0x4000);
+                    vm_deallocate(mach_task_self(), cand, CORE_NEAR_ARENA_BYTES);
                     g_near_arena_count--;
                 } else {
-                    vm_deallocate(mach_task_self(), cand, 0x4000);
+                    vm_deallocate(mach_task_self(), cand, CORE_NEAR_ARENA_BYTES);
                 }
             }
         }
@@ -325,10 +361,39 @@ static bool find_code_section(const struct mach_header_64 *mh, intptr_t slide,
     return false;
 }
 
+static bool macho_has_section(const struct mach_header_64 *mh, const char *segname, const char *sectname) {
+    if (!mh || mh->magic != MH_MAGIC_64) return false;
+    const uint8_t *lc_ptr = (const uint8_t *)(mh + 1);
+    for (uint32_t i = 0; i < mh->ncmds; i++) {
+        const struct load_command *lc = (const struct load_command *)lc_ptr;
+        if (lc->cmd == LC_SEGMENT_64) {
+            const struct segment_command_64 *sc = (const struct segment_command_64 *)lc_ptr;
+            if (strncmp(sc->segname, segname, 16) == 0) {
+                const struct section_64 *sec = (const struct section_64 *)(sc + 1);
+                for (uint32_t j = 0; j < sc->nsects; j++) {
+                    if (strncmp(sec[j].sectname, sectname, 16) == 0) return true;
+                }
+            }
+        }
+        if (lc->cmdsize == 0) break;
+        lc_ptr += lc->cmdsize;
+    }
+    return false;
+}
+
+static void arm_selfcheck_startup_hw(const void *mh);
+
 size_t core_svc_patch_image(const void *mh, const char *path) {
     if (!mh || ((const struct mach_header *)mh)->magic != MH_MAGIC_64) return 0;
     if (core_macho_is_encrypted(mh)) {
         svc_logf("svc_patch_skip_crypt %s", path ? path : "?");
+        return 0;
+    }
+    if (macho_has_section((const struct mach_header_64 *)mh, "__ETC", "__PII")) {
+        svc_logf("svc_patch_skip_selfcheck %s", path ? path : "?");
+        if (g_svc_prof.hook_hw_bp) {
+            arm_selfcheck_startup_hw(mh);
+        }
         return 0;
     }
     core_rebind_image_t img;
@@ -353,9 +418,18 @@ size_t core_svc_patch_image(const void *mh, const char *path) {
         return 0;
     }
     if (n > 128) {
-        svc_logf("svc_patch_skip %s n=%zu", path ? path : "?", n);
-        free(hits);
-        return 0;
+        size_t total_svc = 0;
+        bool has_svc0_or_cff = false;
+        size_t kept = core_scan_sensitive_svc_instructions((const uint8_t *)(uintptr_t)code_va,
+                                                           (size_t)code_sz, hits, 512U,
+                                                           &total_svc, &has_svc0_or_cff);
+        if (has_svc0_or_cff || kept == 0 || kept > 512U) {
+            svc_logf("svc_patch_skip %s n=%zu kept=%zu", path ? path : "?", total_svc ? total_svc : n, kept);
+            free(hits);
+            return 0;
+        }
+        svc_logf("svc_patch_filtered %s total=%zu kept=%zu", path ? path : "?", total_svc, kept);
+        n = kept;
     }
     size_t obf_off = 0;
     if (core_svc_image_is_obfuscated((const uint8_t *)(uintptr_t)code_va,
@@ -445,12 +519,13 @@ size_t core_svc_patch_dsc_slots(const void *mh, const char *path,
         if (strncmp(s->segname, "__DATA", 6) != 0 && strncmp(s->segname, "__AUTH", 6) != 0) {
             continue;
         }
-        if (s->vmsize < 8) continue;
+        if (s->vmsize < 8 || s->filesize < 8) continue;
+        size_t scan_sz = (s->filesize < s->vmsize) ? (size_t)s->filesize : (size_t)s->vmsize;
         uint64_t seg_va = (uint64_t)((intptr_t)s->vmaddr + (intptr_t)img.slide);
 
         core_data_slot_hit_t hits[128];
         size_t n = core_scan_dsc_data_slots((const uint8_t *)(uintptr_t)seg_va,
-                                            (size_t)s->vmsize, gadget_vas, num_gadgets,
+                                            scan_sz, gadget_vas, num_gadgets,
                                             0x00007fffffffffffULL, hits, 128);
         if (n == 0) continue;
         if (n > 128) n = 128;
@@ -484,11 +559,19 @@ static bool safe_cstr_nonempty(uint64_t ptr_val, const char **out_s) {
     return true;
 }
 
+static long svc_readlink_noerrno(const char *path, char *buf, size_t cap, void *ctx) {
+    (void)ctx;
+    uint32_t carry = 0;
+    long r = core_raw_syscall6((uint64_t)SYS_readlink, (uint64_t)(uintptr_t)path,
+                               (uint64_t)(uintptr_t)buf, (uint64_t)cap, 0, 0, 0, &carry);
+    return carry ? -1L : r;
+}
+
 __attribute__((noinline))
 static int svc_handle_statfs64(core_svc_frame_t *f) {
     uint32_t carry = 0;
     const char *p = NULL;
-    if (safe_cstr_nonempty(f->x[0], &p) && core_path_is_restricted(p)) {
+    if (safe_cstr_nonempty(f->x[0], &p) && core_path_is_restricted_resolved(p, svc_readlink_noerrno, NULL)) {
         svc_logf("SVC345_DENY %s", p);
         f->x[0] = (uint64_t)ENOENT;
         f->out_carry = 1;
@@ -618,13 +701,24 @@ int core_svc_dispatch(core_svc_frame_t *f) {
     uint32_t carry = 0;
 
     if (g_trace_svc && sysno != SYS_exit && sysno != 153 && sysno != 199 && sysno != 197 &&
-        sysno != 73 && sysno != 6 && !(sysno == 92 && (int)f->x[1] == 97)) {
+        sysno != 73 && sysno != 6 && sysno != 297 && sysno != 336 &&
+        sysno != 340 && sysno != 344 && sysno != 345 && !(sysno == 92 && (int)f->x[1] == 97)) {
         if (sysno == SYS_open || sysno == SYS_access || sysno == SYS_access_extended ||
             sysno == SYS_stat64 || sysno == SYS_lstat64 || sysno == SYS_statfs64 ||
-            sysno == SYS_readlink) {
-            const char *p = NULL;
-            if (safe_cstr_nonempty(f->x[0], &p)) {
-                svc_logf("SVC_PATH no=%d %s", sysno, p);
+            sysno == SYS_readlink || sysno == 10 || sysno == 57) {
+            const char *p = NULL, *p2 = NULL;
+            if (sysno == 57 && safe_cstr_nonempty(f->x[0], &p) && safe_cstr_nonempty(f->x[1], &p2)) {
+                svc_logf("SVC57_SYM %s -> %s", p, p2);
+            } else if (safe_cstr_nonempty(f->x[0], &p)) {
+                svc_logf("SVC_PATH no=%d site=%#llx %s", sysno, (unsigned long long)f->site, p);
+            } else {
+                svc_logf("SVC_PATH_NULL no=%d site=%#llx x0=%#llx", sysno, (unsigned long long)f->site, (unsigned long long)f->x[0]);
+            }
+        } else if (sysno != -47 && sysno != -31 && sysno != -29 && sysno != -28) {
+            static _Atomic int s_svc_tr = 0;
+            if (atomic_fetch_add_explicit(&s_svc_tr, 1, memory_order_relaxed) < 60) {
+                svc_logf("SVC_DISPATCH no=%d site=%#llx x0=%#llx", sysno,
+                         (unsigned long long)f->site, (unsigned long long)f->x[0]);
             }
         }
     }
@@ -734,11 +828,20 @@ int core_svc_dispatch(core_svc_frame_t *f) {
         sysno == SYS_open_nocancel || sysno == SYS_open_dprotected_np ||
         sysno == SYS_readlink) {
         const char *p = NULL;
-        if (safe_cstr_nonempty(f->x[0], &p) && core_path_is_restricted(p)) {
-            svc_logf("SVC%d_DENY %s", sysno, p);
-            f->x[0] = (uint64_t)ENOENT;
-            f->out_carry = 1;
-            return 1;
+        if (safe_cstr_nonempty(f->x[0], &p)) {
+            if (core_path_is_restricted_resolved(p, svc_readlink_noerrno, NULL)) {
+                svc_logf("SVC%d_DENY %s", sysno, p);
+                f->x[0] = (uint64_t)ENOENT;
+                f->out_carry = 1;
+                return 1;
+            }
+            uintptr_t sc_mh = atomic_load_explicit(&g_selfcheck_mh, memory_order_acquire);
+            uintptr_t sc_end = atomic_load_explicit(&g_selfcheck_end, memory_order_acquire);
+            if (sc_mh != 0 && f->site >= sc_mh && f->site < sc_end &&
+                access("/tmp/cn_trace_api", F_OK) == 0) {
+                svc_logf("SVC%d_ALLOW %s site=%#llx", sysno, p, (unsigned long long)(f->site - sc_mh));
+                core_next_flush_diag_now();
+            }
         }
         return 0;
     }
@@ -751,7 +854,7 @@ int core_svc_dispatch(core_svc_frame_t *f) {
         int dfd = (int)f->x[0];
         if (safe_cstr_nonempty(f->x[1], &p) &&
             (p[0] == '/' || dfd == CORE_AT_FDCWD) &&
-            core_path_is_restricted(p)) {
+            core_path_is_restricted_resolved(p, svc_readlink_noerrno, NULL)) {
             svc_logf("SVC%d_AT_DENY %s", sysno, p);
             f->x[0] = (uint64_t)ENOENT;
             f->out_carry = 1;
@@ -792,9 +895,8 @@ int core_svc_dispatch(core_svc_frame_t *f) {
         pthread_mutex_lock(&g_svc_ctl_lock);
         core_sysctl_action_t act = core_sysctl_classify(g_svc_sct, mib, nlen, getpid());
         pthread_mutex_unlock(&g_svc_ctl_lock);
-        if (!(nlen == 2 && mib[0] == 1 && mib[1] == 65)) {
-            svc_logf("SVC202 mib=%d,%d len=%zu act=%d", mib[0], nlen > 1 ? mib[1] : -1, nlen, (int)act);
-        }
+        svc_logf("SVC202 mib=%d,%d len=%zu act=%d site=%#llx",
+                 mib[0], nlen > 1 ? mib[1] : -1, nlen, (int)act, (unsigned long long)f->site);
 
         if (act == CORE_SYSCTL_DENY_ENOENT) {
             svc_logf("SVC202_ACT deny mib0=%d mib1=%d", mib[0], nlen > 1 ? mib[1] : -1);
@@ -906,8 +1008,19 @@ int core_svc_dispatch(core_svc_frame_t *f) {
 
     if (sysno == SYS_connect && f->x[1] >= 0x100000000ULL &&
         f->x[2] >= 16U && f->x[2] <= 256U) {
+        const uint8_t *sb = (const uint8_t *)(uintptr_t)f->x[1];
+        if (sb[1] == 2U && f->x[2] >= 8U) {
+            uint16_t port = (uint16_t)(((uint16_t)sb[2] << 8) | sb[3]);
+            svc_logf("SVC98_CON fam=2 ip=%u.%u.%u.%u port=%u site=%#llx",
+                     (unsigned)sb[4], (unsigned)sb[5], (unsigned)sb[6], (unsigned)sb[7],
+                     (unsigned)port, (unsigned long long)f->site);
+        } else if (sb[1] == 30U) {
+            uint16_t port = (uint16_t)(((uint16_t)sb[2] << 8) | sb[3]);
+            svc_logf("SVC98_CON fam=30 port=%u site=%#llx",
+                     (unsigned)port, (unsigned long long)f->site);
+        }
         if (core_sockaddr_is_restricted_probe((const void *)(uintptr_t)f->x[1], (uint32_t)f->x[2])) {
-            svc_logf("SVC98_DENY 27042");
+            svc_logf("SVC98_DENY 27042/22");
             f->x[0] = (uint64_t)ECONNREFUSED;
             f->out_carry = 1;
             return 1;
@@ -1137,6 +1250,9 @@ static void hw_arm_all_threads(bool log_first) {
         svc_logf("HW_ARM ok=%d/%u slots=%zu tsk_kr=%d bvr0=%#llx bcr0=%#llx",
                  ok, (unsigned)n, armed_slots, (int)tsk_kr,
                  (unsigned long long)rb_bvr0, (unsigned long long)rb_bcr0);
+        svc_logf("HW_WVR wvr0=%#llx wcr0=%#llx ws=%#llx",
+                 (unsigned long long)dbg.__wvr[0], (unsigned long long)dbg.__wcr[0],
+                 (unsigned long long)ws);
     }
 }
 
@@ -1153,11 +1269,11 @@ static void *hw_watch_thread(void *arg) {
         exception_behavior_t b = 0;
         thread_state_flavor_t f = 0;
         mach_msg_type_number_t cnt = 1;
-        if (task_get_exception_ports(mach_task_self(), EXC_MASK_BREAKPOINT,
+        if (task_get_exception_ports(mach_task_self(), hw_task_exc_mask(),
                                      &m, &cnt, &p, &b, &f) == KERN_SUCCESS &&
             p != port) {
             kern_return_t rkr = task_set_exception_ports(
-                mach_task_self(), EXC_MASK_BREAKPOINT,
+                mach_task_self(), hw_task_exc_mask(),
                 port, EXCEPTION_STATE_IDENTITY, ARM_THREAD_STATE64);
             svc_logf("HW_EXCREARM ms=%u prev=%#x kr=%d", ms, (unsigned)p, (int)rkr);
             core_next_flush_diag_now();
@@ -1208,13 +1324,20 @@ static kern_return_t hw_handle_exc(exception_type_t type, mach_port_t thread,
         old_cnt >= ARM_THREAD_STATE64_COUNT && (cnt > 0 || ws != 0 || wcnt > 0)) {
         if (cnt > CORE_MAX_HW_BPS) cnt = CORE_MAX_HW_BPS;
         arm_thread_state64_t *st = (arm_thread_state64_t *)new_st;
-        uintptr_t pc = (uintptr_t)arm_thread_state64_get_pc(*st);
+        uintptr_t pc = (uintptr_t)core_strip_u64((uint64_t)arm_thread_state64_get_pc(*st));
         size_t hit_idx = SIZE_MAX;
         for (size_t k = 0; k < cnt; k++) {
             if (pc == g_hw_bps[k].addr) {
                 hit_idx = k;
                 break;
             }
+        }
+        bool is_da_trap = (code && code_cnt >= 1 && (uint32_t)code[0] == 0x102U);
+        if (hit_idx == SIZE_MAX && !is_da_trap && hw_is_retired_site(pc)) {
+            if (thread != MACH_PORT_NULL) {
+                hw_arm_single_thread(thread);
+            }
+            return KERN_SUCCESS;
         }
         if (hit_idx != SIZE_MAX) {
             int kind = g_hw_bps[hit_idx].kind;
@@ -1257,6 +1380,43 @@ static kern_return_t hw_handle_exc(exception_type_t type, mach_port_t thread,
                 frame.site = (uint64_t)pc;
                 frame.pad = (uint64_t)arm_thread_state64_get_fp(*st);
                 int handled = core_svc_dispatch(&frame);
+                if (handled ||
+                    (frame.sysno >= 0 &&
+                     ((int)frame.sysno == 153 || (int)frame.sysno == 199 || (int)frame.sysno == 6 || (int)frame.sysno == 5 || (int)frame.sysno == 398 ||
+                      (int)frame.sysno == 33 || (int)frame.sysno == 58 || (int)frame.sysno == 202 || (int)frame.sysno == 336 ||
+                      (int)frame.sysno == 338 || (int)frame.sysno == 339 || (int)frame.sysno == 340 || (int)frame.sysno == 344 ||
+                      (int)frame.sysno == 345 || (int)frame.sysno == 346 || (int)frame.sysno == 347 ||
+                      (int)frame.sysno == 463 || (int)frame.sysno == 464 || (int)frame.sysno == 466 || (int)frame.sysno == 469 || (int)frame.sysno == 473 ||
+                      (int)frame.sysno == 20 || (int)frame.sysno == 39 || (int)frame.sysno == 24 || (int)frame.sysno == 47 || (int)frame.sysno == 116 ||
+                      (int)frame.sysno == 197 || (int)frame.sysno == 73 || (int)frame.sysno == 74 || (int)frame.sysno == 294))) {
+                    if (atomic_load_explicit(&g_adv_active, memory_order_acquire) && hit_idx < CORE_MAX_HW_BPS &&
+                        frame.sysno != SYS_sysctl) {
+                        size_t cur = atomic_load_explicit(&g_adv_cursor, memory_order_acquire);
+                        if (cur < g_adv_total) {
+                            size_t next_i = atomic_fetch_add_explicit(&g_adv_cursor, 1U, memory_order_acq_rel);
+                            if (next_i < g_adv_total) {
+                                uintptr_t nsite = g_adv_sites[next_i];
+                                hw_record_retired(pc);
+                                g_hw_bps[hit_idx].addr = nsite;
+                                arm_debug_state64_t adbg;
+                                mach_msg_type_number_t adc = ARM_DEBUG_STATE64_COUNT;
+                                memset(&adbg, 0, sizeof(adbg));
+                                if (thread != MACH_PORT_NULL &&
+                                    thread_get_state(thread, ARM_DEBUG_STATE64, (thread_state_t)&adbg, &adc) == KERN_SUCCESS) {
+                                    adbg.__bvr[hit_idx] = (uint64_t)nsite;
+                                    adbg.__bcr[hit_idx] = CORE_HW_DBG_BCR;
+                                    (void)thread_set_state(thread, ARM_DEBUG_STATE64, (thread_state_t)&adbg, ARM_DEBUG_STATE64_COUNT);
+                                }
+                                hw_arm_all_threads(false);
+                                svc_logf("ADV_SLOT slot=%zu sys=%d old=%#llx next=%#llx (%zu/%zu)",
+                                         hit_idx, (int)frame.sysno,
+                                         (unsigned long long)(g_adv_base ? pc - g_adv_base : pc),
+                                         (unsigned long long)(g_adv_base ? nsite - g_adv_base : nsite),
+                                         next_i + 1U, g_adv_total);
+                            }
+                        }
+                    }
+                }
                 if (handled) {
                     st->__x[0] = frame.x[0];
                     if (frame.sysno >= 0) {
@@ -1265,19 +1425,22 @@ static kern_return_t hw_handle_exc(exception_type_t type, mach_port_t thread,
                     hw_set_pc(st, pc + 4);
                     return KERN_SUCCESS;
                 }
-                /* Fast in-handler passthrough for non-blocking `svc #0x80; ret` traps:
+                /* Fast in-handler passthrough for non-blocking `svc #0x80` / `svc #0` traps:
                  * avoids disarm/step/rearm overhead on high-volume BSD calls, VM traps, and kernel MIG RPCs. */
-                if (*(const uint32_t *)(pc + 4) == CORE_ARM64_RET) {
+                {
                     int sn = (int)frame.sysno;
                     bool fast_bsd = (sn == 153 || sn == 199 || sn == 6 || sn == 5 || sn == 398 ||
                                      sn == 33 || sn == 58 || sn == 202 || sn == 336 ||
                                      sn == 338 || sn == 339 || sn == 340 || sn == 344 ||
                                      sn == 345 || sn == 346 || sn == 347 ||
+                                     sn == 463 || sn == 464 || sn == 466 || sn == 469 || sn == 473 ||
                                      sn == 20 || sn == 39 || sn == 24 || sn == 47 || sn == 116 ||
                                      sn == 197 || sn == 73 || sn == 74 || sn == 294 ||
-                                     sn == -10 || sn == -12 || sn == -14 || sn == -15);
+                                     ((*(const uint32_t *)(pc + 4) == CORE_ARM64_RET) &&
+                                      (sn == -10 || sn == -12 || sn == -14 || sn == -15)));
                     bool fast_mig = false;
-                    if (sn == -47 && st->__x[0] >= 0x100000000ULL) {
+                    if (sn == -47 && st->__x[0] >= 0x100000000ULL &&
+                        *(const uint32_t *)(pc + 4) == CORE_ARM64_RET) {
                         int32_t mid = (int32_t)(st->__x[4] >> 32);
                         if (mid == 4808 || mid == 4801 || mid == 4806 || mid == 3402 || mid == 3404) {
                             if (mid == 4808 && atomic_load_explicit(&g_slot_img_mh, memory_order_acquire) != 0) {
@@ -1324,6 +1487,17 @@ static kern_return_t hw_handle_exc(exception_type_t type, mach_port_t thread,
                     }
                     st->__x[1] = filtered;
                 }
+            } else if (kind == CORE_HW_KIND_LOG) {
+                uint64_t lr = (uint64_t)arm_thread_state64_get_lr(*st);
+                uintptr_t base = g_adv_base;
+                uint64_t pc_r = (base && pc > base) ? (uint64_t)(pc - base) : (uint64_t)pc;
+                uint64_t lr_r = (base && lr > base) ? (uint64_t)(lr - base) : lr;
+                svc_logf("LOG_BP pc=%#llx lr=%#llx x0=%#llx x1=%#llx x8=%#llx",
+                         (unsigned long long)pc_r, (unsigned long long)lr_r,
+                         (unsigned long long)st->__x[0],
+                         (unsigned long long)st->__x[1],
+                         (unsigned long long)st->__x[8]);
+                core_next_flush_diag_now();
             }
             /* Step past this non-forged site by disarming slot hit_idx briefly. */
             arm_debug_state64_t dbg;
@@ -1393,10 +1567,13 @@ static kern_return_t hw_handle_exc(exception_type_t type, mach_port_t thread,
                 if (is_ind_slot) {
                     uint64_t cur = *(const uint64_t *)ws;
                     uintptr_t mh_base = atomic_load_explicit(&g_slot_img_mh, memory_order_acquire);
+                    if (!mh_base) mh_base = g_adv_base;
                     uintptr_t pc_rva = (mh_base && pc > mh_base && pc < mh_base + 0x2000000ULL) ? (pc - mh_base) : pc;
                     bool added = (cand != 0 && insn_is_svc_ret(cand) && hw_add_site(cand, CORE_HW_KIND_SVC));
-                    svc_logf("IND_SLOT_WR pc=%#llx insn=%#x cand=%#llx cur=%#llx added=%d",
-                             (unsigned long long)pc_rva, insn,
+                    svc_logf("IND_SLOT_WR pc=%#llx lr=%#llx insn=%#x cand=%#llx cur=%#llx added=%d",
+                             (unsigned long long)pc_rva,
+                             (unsigned long long)(mh_base && arm_thread_state64_get_lr(*st) > mh_base ? (uintptr_t)arm_thread_state64_get_lr(*st) - mh_base : (uintptr_t)arm_thread_state64_get_lr(*st)),
+                             insn,
                              (unsigned long long)cand, (unsigned long long)cur, added ? 1 : 0);
                     core_next_flush_diag_now();
                     if (added) {
@@ -1737,52 +1914,181 @@ void core_svc_arm_thunk_hwforge(const void *mh, const char *path) {
     svc_logf("THUNK_HWFORGE_ARMED count=%zu first=%p kr=%d", site_count, (const void *)sites[0], (int)kr);
 }
 
-void core_svc_arm_cluster_hw(const void *mh, const char *path) {
-    if (!mh || !path || !core_path_has_prefix_hash(path, 0x77ffc2dd27ca5f3dULL, 11)) return;
-    static const uintptr_t kOffs[] = {
-        0xf0e88u, 0xf11b8u, 0xef568u, 0xe89c8u, 0xe8fc0u, 0xe9b78u
+static void arm_selfcheck_startup_hw(const void *mh) {
+    if (!mh) return;
+    core_rebind_image_t simg;
+    core_rebind_parse_image(&simg, mh);
+    uint64_t tva = 0, tsz = 0, cva = 0, csz = 0;
+    if (find_code_section((const struct mach_header_64 *)mh, (intptr_t)simg.slide, &tva, &tsz, &cva, &csz) && tsz > 0) {
+        atomic_store_explicit(&g_selfcheck_mh, (uintptr_t)mh, memory_order_release);
+        atomic_store_explicit(&g_selfcheck_end, (uintptr_t)(tva + tsz), memory_order_release);
+    }
+    static const uintptr_t kSelfcheckStartupOffs[] = {
+        0x3275f4u, 0x32c7c8u, 0x331600u, 0x336c90u, 0x33bbfcu, 0x761e88u
     };
+    const uintptr_t *offs = kSelfcheckStartupOffs;
+    size_t n_offs = sizeof(kSelfcheckStartupOffs) / sizeof(kSelfcheckStartupOffs[0]);
     size_t added = 0;
-    for (size_t i = 0; i < sizeof(kOffs) / sizeof(kOffs[0]); i++) {
-        uintptr_t site = (uintptr_t)mh + kOffs[i];
+    for (size_t i = 0; i < n_offs; i++) {
+        uintptr_t site = (uintptr_t)mh + offs[i];
         uint32_t insn = 0;
         memcpy(&insn, (const void *)site, 4);
         if (insn == CORE_ARM64_SVC_80 || insn == CORE_ARM64_SVC_0) {
-            hw_add_site(site, CORE_HW_KIND_SVC);
-            added++;
-        }
-    }
-    if (added == 0) {
-        core_rebind_image_t img;
-        core_rebind_parse_image(&img, mh);
-        uint64_t text_va = 0, text_sz = 0, code_va = 0, code_sz = 0;
-        if (find_code_section((const struct mach_header_64 *)mh, (intptr_t)img.slide,
-                              &text_va, &text_sz, &code_va, &code_sz) && code_sz >= 8) {
-            core_svc_hit_t hits[64];
-            size_t n = core_scan_svc_instructions((const uint8_t *)(uintptr_t)code_va,
-                                                  (size_t)code_sz, hits, 64);
-            size_t cluster[CORE_MAX_HW_BPS];
-            size_t cn = core_svc_select_svc0_cluster((const uint8_t *)(uintptr_t)code_va,
-                                                     (size_t)code_sz, hits, n,
-                                                     cluster, CORE_MAX_HW_BPS);
-            for (size_t k = 0; k < cn && added < CORE_MAX_HW_BPS; k++) {
-                hw_add_site((uintptr_t)(code_va + cluster[k]), CORE_HW_KIND_SVC);
-                added++;
-            }
-            if (added == 0) {
-                for (size_t i = 0; i < n && added < CORE_MAX_HW_BPS; i++) {
-                    if (!hits[i].is_svc_0) {
-                        hw_add_site((uintptr_t)(code_va + hits[i].offset), CORE_HW_KIND_SVC);
-                        added++;
-                    }
-                }
-            }
+            if (hw_add_site(site, CORE_HW_KIND_SVC)) added++;
         }
     }
     if (added > 0) {
         kern_return_t kr = hw_ensure_started();
         hw_arm_all_threads(true);
-        svc_logf("CLUSTER_HW_ARMED count=%zu kr=%d", added, (int)kr);
+        svc_logf("PII_HW_ARMED count=%zu kr=%d", added, (int)kr);
+    }
+}
+
+static void selfcheck_arm_table(uintptr_t mh, const uintptr_t *svc_offs, size_t svc_cnt,
+                                const uintptr_t *log_offs, size_t log_cnt,
+                                const char *tag, uintptr_t caller_off) {
+    while (atomic_flag_test_and_set_explicit(&s_bp_lock, memory_order_acquire)) {}
+    size_t n = 0;
+    for (size_t i = 0; i < svc_cnt && n < CORE_MAX_HW_BPS; i++) {
+        uintptr_t site = mh + svc_offs[i];
+        uint32_t insn = 0;
+        memcpy(&insn, (const void *)site, 4);
+        if (insn == CORE_ARM64_SVC_80 || insn == CORE_ARM64_SVC_0) {
+            g_hw_bps[n].addr = site;
+            g_hw_bps[n].kind = CORE_HW_KIND_SVC;
+            n++;
+        }
+    }
+    for (size_t i = 0; i < log_cnt && n < CORE_MAX_HW_BPS; i++) {
+        g_hw_bps[n].addr = mh + log_offs[i];
+        g_hw_bps[n].kind = CORE_HW_KIND_LOG;
+        n++;
+    }
+    atomic_store_explicit(&g_hw_bp_count, n, memory_order_release);
+    atomic_flag_clear_explicit(&s_bp_lock, memory_order_release);
+    if (n > 0) {
+        g_adv_base = mh;
+        (void)hw_ensure_started();
+        hw_arm_all_threads(true);
+        svc_logf("%s count=%zu caller_off=%#llx", tag, n, (unsigned long long)caller_off);
+        core_next_flush_diag_now();
+    }
+}
+
+static size_t selfcheck_scan_sysno(uintptr_t mh, uintptr_t start, uintptr_t end,
+                                   size_t max_span, int target_sysno,
+                                   uintptr_t *out_offs, size_t max_out) {
+    if (mh == 0 || end <= start || !out_offs || max_out == 0) return 0;
+    size_t span = (size_t)((end - start < max_span) ? (end - start) : max_span);
+    const uint8_t *buf = (const uint8_t *)start;
+    size_t cnt = 0;
+    for (size_t off = 0; off + 4U <= span && cnt < max_out; off += 4U) {
+        uint32_t insn = 0;
+        memcpy(&insn, buf + off, 4U);
+        if (insn == CORE_ARM64_SVC_80) {
+            int sn = -1;
+            if (core_svc_extract_static_sysno(buf, span, off, &sn) && sn == target_sysno) {
+                out_offs[cnt++] = (start + off) - mh;
+            }
+        }
+    }
+    return cnt;
+}
+
+void core_svc_on_ifaddrs_probe(uintptr_t caller) {
+    uintptr_t mh = atomic_load_explicit(&g_selfcheck_mh, memory_order_acquire);
+    uintptr_t end = atomic_load_explicit(&g_selfcheck_end, memory_order_acquire);
+    uintptr_t c = (uintptr_t)core_strip_u64((uint64_t)caller);
+    if (mh == 0 || end <= mh || c < mh || c >= end) return;
+
+    uintptr_t con_offs[16];
+    size_t ccnt = selfcheck_scan_sysno(mh, c, end, 0x45000U, SYS_connect, con_offs, 16U);
+    if (ccnt == 0) return;
+    size_t start_i = (ccnt > CORE_MAX_HW_BPS) ? (ccnt - CORE_MAX_HW_BPS) : 0U;
+    selfcheck_arm_table(mh, con_offs + start_i, ccnt - start_i,
+                        NULL, 0, "PII_IFCON_ARMED", c - mh);
+}
+
+void core_svc_on_freeifaddrs_probe(uintptr_t caller) {
+    uintptr_t mh = atomic_load_explicit(&g_selfcheck_mh, memory_order_acquire);
+    uintptr_t end = atomic_load_explicit(&g_selfcheck_end, memory_order_acquire);
+    uintptr_t c = (uintptr_t)core_strip_u64((uint64_t)caller);
+    if (mh == 0 || end <= mh || c < mh || c >= end) return;
+
+    uintptr_t post_offs[CORE_MAX_HW_BPS];
+    size_t pcnt = selfcheck_scan_sysno(mh, c, end, 0x48000U, SYS_access, post_offs, 3U);
+    if (pcnt < CORE_MAX_HW_BPS) {
+        pcnt += selfcheck_scan_sysno(mh, c, end, 0x70000U, SYS_sysctl,
+                                     post_offs + pcnt, CORE_MAX_HW_BPS - pcnt);
+    }
+    static const uintptr_t kSysctlOffs[] = { 0x761e88u, 0x762088u, 0x7621f0u };
+    for (size_t i = 0; i < sizeof(kSysctlOffs) / sizeof(kSysctlOffs[0]) && pcnt < CORE_MAX_HW_BPS; i++) {
+        bool dup = false;
+        for (size_t j = 0; j < pcnt; j++) {
+            if (post_offs[j] == kSysctlOffs[i]) { dup = true; break; }
+        }
+        if (!dup) post_offs[pcnt++] = kSysctlOffs[i];
+    }
+
+    selfcheck_arm_table(mh, post_offs, pcnt,
+                        NULL, 0U, "PII_FREEIF_ARMED", c - mh);
+}
+
+void core_svc_arm_cluster_hw(const void *mh, const char *path) {
+    if (!mh || !path || !core_path_has_prefix_hash(path, 0x77ffc2dd27ca5f3dULL, 11)) return;
+    core_rebind_image_t img;
+    core_rebind_parse_image(&img, mh);
+    uint64_t text_va = 0, text_sz = 0, code_va = 0, code_sz = 0;
+    if (!find_code_section((const struct mach_header_64 *)mh, (intptr_t)img.slide,
+                           &text_va, &text_sz, &code_va, &code_sz) || code_sz < 8) {
+        return;
+    }
+
+    g_adv_base = (uintptr_t)mh;
+    core_svc_hit_t hits[256];
+    size_t n = core_scan_svc_instructions((const uint8_t *)(uintptr_t)code_va,
+                                          (size_t)code_sz, hits, 256);
+
+    static const uintptr_t kWaveOffs[] = {
+        0x106f68u, 0x9c930u, 0x10216cu, 0x13e0fcu, 0x107584u, 0x1067ecu,
+        0x107790u, 0x1086f4u, 0x10173cu, 0xff1ecu,
+        0x88778u, 0x8df1cu, 0x8e724u, 0xff3e0u, 0xff600u, 0xffd94u,
+        0x9e5d4u, 0x9fa8cu, 0x9ec00u, 0x9fb48u, 0x9f228u, 0x9f0acu, 0x9fd94u, 0x9fe10u,
+        0xa1590u, 0xa26c0u, 0xa2544u, 0xa2a30u, 0xa308cu, 0xa2258u, 0xa24ccu, 0xa2f9cu,
+        0x9e110u, 0x1012a0u,
+        0x9fc64u, 0xa0424u, 0xa0ff0u, 0xa10a4u, 0xa13f4u, 0xa31d0u
+    };
+    size_t qcnt = 0;
+    for (size_t k = 0; k < sizeof(kWaveOffs) / sizeof(kWaveOffs[0]) && qcnt < 64U; k++) {
+        uintptr_t site_va = (uintptr_t)mh + kWaveOffs[k];
+        g_adv_sites[qcnt++] = site_va;
+    }
+    for (size_t i = 0; i < n && qcnt < 64U; i++) {
+        uintptr_t site_va = (uintptr_t)(code_va + hits[i].offset);
+        bool dup = false;
+        for (size_t j = 0; j < qcnt; j++) {
+            if (g_adv_sites[j] == site_va) { dup = true; break; }
+        }
+        if (!dup) g_adv_sites[qcnt++] = site_va;
+    }
+    g_adv_total = qcnt;
+    size_t init_cnt = (qcnt < CORE_MAX_HW_BPS) ? qcnt : CORE_MAX_HW_BPS;
+    size_t added = 0;
+    for (size_t i = 0; i < init_cnt; i++) {
+        if (hw_add_site(g_adv_sites[i], CORE_HW_KIND_SVC)) {
+            added++;
+        }
+    }
+    atomic_store_explicit(&g_adv_cursor, init_cnt, memory_order_release);
+    atomic_store_explicit(&g_adv_active, false, memory_order_release);
+
+    if (added > 0) {
+        svc_logf("CLUSTER_HW_ARMING count=%zu total=%zu", added, qcnt);
+        core_next_flush_diag_now();
+        kern_return_t kr = hw_ensure_started();
+        if (added > 0) hw_arm_all_threads(true);
+        svc_logf("CLUSTER_HW_ARMED count=%zu total=%zu kr=%d", added, qcnt, (int)kr);
+        core_next_flush_diag_now();
     }
 }
 

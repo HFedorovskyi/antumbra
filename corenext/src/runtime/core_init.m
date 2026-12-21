@@ -5,6 +5,7 @@
 #include <mach-o/loader.h>
 #include <mach/mach.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -33,6 +34,7 @@ static core_integ_watch_table_t g_integ_watch;
 static pthread_mutex_t g_integ_watch_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t g_dsc_svc_gadgets[64];
 static size_t g_dsc_svc_gadget_count = 0;
+static _Atomic bool g_ctor_enumerating = false;
 static const void *g_self_mh = NULL;
 static bool g_process_svc_guard = false;
 
@@ -314,7 +316,9 @@ static void inspect_loaded_image(const struct mach_header *mh, intptr_t slide) {
     if (core_svc_has_indirect_slot_target()) {
         (void)core_hooks_rebind_data_stubs();
     }
-    core_next_flush_diag_now();
+    if (!atomic_load_explicit(&g_ctor_enumerating, memory_order_relaxed)) {
+        core_next_flush_diag_now();
+    }
 }
 
 size_t core_next_copy_diag(char out_lines[][CORE_DIAG_LINE_MAX], size_t max_out) {
@@ -329,7 +333,10 @@ void core_next_flush_diag_now(void) {
     pthread_mutex_lock(&s_flush_lock);
     char out_path[512];
     char tmp_path[528];
-    snprintf(out_path, sizeof(out_path), "%s/Library/Caches/corenext_diag.log", home);
+    const char *sub = (access("/tmp/cn_diag_docs", F_OK) == 0)
+                          ? "Documents/corenext_diag.log"
+                          : "Library/Caches/corenext_diag.log";
+    snprintf(out_path, sizeof(out_path), "%s/%s", home, sub);
     snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", out_path);
     int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) {
@@ -405,6 +412,9 @@ static core_guard_tier_t select_initial_tier(int64_t *out_guard_start) {
 
 __attribute__((constructor))
 static void core_next_ctor(void) {
+    struct timespec ts_start = {0, 0}, ts_end = {0, 0};
+    clock_gettime(CLOCK_MONOTONIC, &ts_start);
+
     if (access("/tmp/cn_noop", F_OK) == 0) return;
 
     const char *dyld_mode = getenv("__CN_DYLD_MODE");
@@ -436,7 +446,9 @@ static void core_next_ctor(void) {
     if (g_profile.hook_dsc_slots) {
         resolve_dsc_svc_gadget();
     }
+    atomic_store_explicit(&g_ctor_enumerating, true, memory_order_relaxed);
     _dyld_register_func_for_add_image(inspect_loaded_image);
+    atomic_store_explicit(&g_ctor_enumerating, false, memory_order_relaxed);
     dispatch_async(dispatch_get_main_queue(), ^{
         core_objc_try_late_hooks(NULL);
         if (core_svc_has_indirect_slot_target()) {
@@ -462,11 +474,14 @@ static void core_next_ctor(void) {
         }
     }
 
-    log_ringf("CoreNext init tier=%s dyld=%s mode=%d mainexe_svc=%d dsc_slots=%d hw_bp=%d guard_start=%lld",
+    clock_gettime(CLOCK_MONOTONIC, &ts_end);
+    long ctor_ms = (ts_end.tv_sec - ts_start.tv_sec) * 1000L +
+                   (ts_end.tv_nsec - ts_start.tv_nsec) / 1000000L;
+    log_ringf("CoreNext init tier=%s dyld=%s mode=%d mainexe_svc=%d dsc_slots=%d hw_bp=%d guard_start=%lld ctor_ms=%ld",
               core_guard_tier_name(tier), dyld_mode_copy,
               (int)g_profile.mode, (int)g_profile.hook_mainexe_svc,
               (int)g_profile.hook_dsc_slots, (int)g_profile.hook_hw_bp,
-              (long long)guard_start);
+              (long long)guard_start, ctor_ms);
 
     if (access("/tmp/corenext_diag.enable", F_OK) == 0) {
         core_next_flush_diag_now();

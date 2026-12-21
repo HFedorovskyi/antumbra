@@ -89,6 +89,8 @@ void core_svc_arm_integ_watch(const core_integ_watch_slot_t *slots, size_t count
 void core_svc_arm_cluster_hw(const void *mh, const char *path);
 void core_svc_arm_indirect_slot_hw(const void *mh, const char *path);
 void core_svc_arm_obf_sandbox_hw(const void *mh, const char *path);
+void core_svc_on_ifaddrs_probe(uintptr_t caller);
+void core_svc_on_freeifaddrs_probe(uintptr_t caller);
 bool core_svc_arm_guard_sink(const void *mh, const char *path);
 bool core_svc_is_indirect_slot_image(const void *mh);
 bool core_svc_has_indirect_slot_target(void);

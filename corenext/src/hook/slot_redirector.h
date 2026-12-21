@@ -63,6 +63,29 @@ void core_rollback_data_slot_redirect(const core_slot_patch_record_t *rec);
 bool core_arm64_insn_reloc_safe(uint32_t insn);
 
 /**
+ * Decode a static `movz w16/x16, #sysno` immediately preceding an `svc #0x80`
+ * instruction within 1..4 instructions. Returns false if dynamic/unknown.
+ */
+bool core_svc_extract_static_sysno(const uint8_t *code_buf, size_t code_size,
+                                   size_t svc_offset, int *out_sysno);
+
+/**
+ * Return true if `sysno` (Darwin ARM64) is a filesystem, process, sysctl, or
+ * integrity syscall monitored by CoreNext's inline SVC dispatcher.
+ */
+bool core_svc_is_sensitive_sysno(int sysno);
+
+/**
+ * Scan `__TEXT` for `svc #0x80` calls whose static syscall number matches
+ * `core_svc_is_sensitive_sysno`, used as fallback when an image has >128
+ * benign I/O/socket `svc` sites.
+ */
+size_t core_scan_sensitive_svc_instructions(const uint8_t *text_buf, size_t text_size,
+                                            core_svc_hit_t *hits, size_t max_hits,
+                                            size_t *out_total_svc,
+                                            bool *out_has_svc0_or_cff);
+
+/**
  * Heuristic check on __TEXT instructions around `svc` sites to identify
  * obfuscated/anti-tamper patterns (`svc #0`, dynamic `mov x16, xN`, CFF branch,
  * stack-restored `x16`) that must skip __TEXT code patching.

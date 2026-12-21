@@ -23,10 +23,36 @@ bool core_path_normalize(const char *in_path, char *out, size_t out_cap);
 void core_path_set_jb_root(const char *jb_root);
 
 /**
- * Evaluate whether a raw path (after lexical normalization) touches a
- * jailbreak / preboot / fakelib / tweak-inject artifact that must be hidden.
+ * Readlink callback compatible with POSIX readlink(2), returning target byte count
+ * without adding a NUL terminator, or < 0 when path is missing or not a symlink.
+ */
+typedef long (*core_readlink_fn)(const char *path, char *buf, size_t cap, void *ctx);
+
+/**
+ * Register a runtime non-hooked readlink implementation used by
+ * core_path_is_restricted() when checking container/temp paths for symlinks.
+ */
+void core_path_set_readlink_fn(core_readlink_fn readlink_fn, void *ctx);
+
+/**
+ * Evaluate whether a raw path (after lexical normalization and optional symlink
+ * resolution via readlink_fn) touches a jailbreak / preboot / fakelib /
+ * tweak-inject artifact that must be hidden.
  */
 bool core_path_is_restricted(const char *raw_path);
+
+/**
+ * Resolve any symlinks inside writable container or temp prefixes along raw_path
+ * using readlink_fn, returning true if at least one symlink was expanded into out.
+ */
+bool core_path_resolve_symlinks(const char *raw_path, core_readlink_fn readlink_fn,
+                                void *ctx, char *out, size_t out_cap);
+
+/**
+ * Pure variant of core_path_is_restricted() using the supplied readlink callback.
+ */
+bool core_path_is_restricted_resolved(const char *raw_path, core_readlink_fn readlink_fn,
+                                      void *ctx);
 
 /**
  * Decide whether a mount record (e.g. getfsstat / statfs) should remain visible

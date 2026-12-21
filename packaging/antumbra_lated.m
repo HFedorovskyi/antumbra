@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <sys/time.h>
 #include <unistd.h>
@@ -249,6 +250,97 @@ static bool claim_proc_once(pid_t pid) {
     return true;
 }
 
+static bool g_bl_inited = false;
+static struct timespec g_bl_mtime = {0, 0};
+static NSSet<NSString *> *g_bl_bundle_ids = nil;
+static NSSet<NSString *> *g_bl_exec_paths = nil;
+static pthread_mutex_t g_bl_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void refresh_blacklist_cache_locked(const char *jbroot) {
+    char cfg_path[PATH_MAX];
+    snprintf(cfg_path, sizeof(cfg_path), "%s/basebin/config.plist", jbroot);
+    struct stat st;
+    if (stat(cfg_path, &st) != 0) {
+        if (!g_bl_inited) {
+            g_bl_bundle_ids = [NSSet set];
+            g_bl_exec_paths = [NSSet set];
+            g_bl_inited = true;
+        }
+        return;
+    }
+    if (g_bl_inited &&
+        st.st_mtimespec.tv_sec == g_bl_mtime.tv_sec &&
+        st.st_mtimespec.tv_nsec == g_bl_mtime.tv_nsec) {
+        return;
+    }
+    g_bl_mtime = st.st_mtimespec;
+    g_bl_inited = true;
+
+    NSMutableSet<NSString *> *bids = [NSMutableSet set];
+    NSMutableSet<NSString *> *paths = [NSMutableSet set];
+    NSData *raw = [NSData dataWithContentsOfFile:NSSTR(cfg_path)];
+    if (raw) {
+        id obj = [NSPropertyListSerialization propertyListWithData:raw
+                                                           options:NSPropertyListImmutable
+                                                            format:NULL
+                                                             error:nil];
+        if ([obj isKindOfClass:[NSDictionary class]]) {
+            id arr = [(NSDictionary *)obj objectForKey:NSSTR("ProcessBlacklist")];
+            if ([arr isKindOfClass:[NSArray class]]) {
+                for (id item in (NSArray *)arr) {
+                    if (![item isKindOfClass:[NSString class]]) continue;
+                    NSString *exe = (NSString *)item;
+                    [paths addObject:exe];
+                    if ([exe hasPrefix:NSSTR("/private/var/")]) {
+                        [paths addObject:[NSSTR("/var/") stringByAppendingString:[exe substringFromIndex:13]]];
+                    } else if ([exe hasPrefix:NSSTR("/var/")]) {
+                        [paths addObject:[NSSTR("/private") stringByAppendingString:exe]];
+                    }
+                    NSString *appDir = [exe stringByDeletingLastPathComponent];
+                    if ([appDir hasSuffix:NSSTR(".app")]) {
+                        NSString *plistPath = [appDir stringByAppendingPathComponent:NSSTR("Info.plist")];
+                        NSData *pd = [NSData dataWithContentsOfFile:plistPath];
+                        if (pd) {
+                            id po = [NSPropertyListSerialization propertyListWithData:pd
+                                                                              options:NSPropertyListImmutable
+                                                                               format:NULL
+                                                                                error:nil];
+                            if ([po isKindOfClass:[NSDictionary class]]) {
+                                id bid = [(NSDictionary *)po objectForKey:NSSTR("CFBundleIdentifier")];
+                                if ([bid isKindOfClass:[NSString class]] && [(NSString *)bid length] > 0) {
+                                    [bids addObject:(NSString *)bid];
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    g_bl_bundle_ids = [bids copy];
+    g_bl_exec_paths = [paths copy];
+}
+
+static bool bundle_id_is_blacklisted(NSString *bid) {
+    if (!bid || bid.length == 0) return false;
+    char jbroot[PATH_MAX];
+    resolve_jbroot(jbroot, sizeof(jbroot));
+    pthread_mutex_lock(&g_bl_lock);
+    refresh_blacklist_cache_locked(jbroot);
+    bool match = g_bl_bundle_ids ? [g_bl_bundle_ids containsObject:bid] : false;
+    pthread_mutex_unlock(&g_bl_lock);
+    return match;
+}
+
+static bool exec_path_is_blacklisted(const char *exec_path, const char *jbroot) {
+    if (!exec_path || exec_path[0] == '\0') return false;
+    pthread_mutex_lock(&g_bl_lock);
+    refresh_blacklist_cache_locked(jbroot);
+    bool match = g_bl_exec_paths ? [g_bl_exec_paths containsObject:NSSTR(exec_path)] : false;
+    pthread_mutex_unlock(&g_bl_lock);
+    return match;
+}
+
 static bool precheck_main_exec_rules(task_t task, const char *jbroot, mach_vm_address_t *out_info_addr) {
     struct task_dyld_info dyld_info;
     mach_vm_address_t info_addr = 0;
@@ -287,6 +379,7 @@ static bool precheck_main_exec_rules(task_t task, const char *jbroot, mach_vm_ad
         usleep(1000);
     }
     if (main_exec[0] == '\0') return false;
+    if (!exec_path_is_blacklisted(main_exec, jbroot)) return false;
 
     char targets_path[PATH_MAX], ov_path[PATH_MAX];
     char def_buf[8192], ov_buf[16384];
@@ -517,25 +610,13 @@ int main(void) {
         Class cls = NSClassFromString(NSSTR("BKSApplicationStateMonitor"));
         if (!cls) return 1;
 
-        static const uint8_t kMonitorBundle[] = {
-            0x39, 0x38, 0x2d, 0x53, 0x1c, 0x7e, 0x62, 0x6e, 0x5e, 0x5a,
-            0xac, 0xfb, 0xb4, 0x96, 0x9a, 0xf6, 0xe6, 0xf2, 0xc4, 0xad
-        };
-        volatile uint8_t seed = 0x5aU;
-        uint8_t s = seed;
-        char bidBuf[sizeof(kMonitorBundle)];
-        for (size_t i = 0; i < sizeof(kMonitorBundle); i++) {
-            uint8_t k = (uint8_t)(s ^ (uint8_t)((i * 13U) & 0xffU));
-            bidBuf[i] = (char)(kMonitorBundle[i] ^ k);
-        }
-        bidBuf[sizeof(bidBuf) - 1] = '\0';
-        NSArray *bundles = [NSArray arrayWithObjects:NSSTR(bidBuf), nil];
-        memset(bidBuf, 0, sizeof(bidBuf));
-        id monitor = [[cls alloc] initWithBundleIDs:bundles states:0xffffffffU];
+        id monitor = [[cls alloc] initWithBundleIDs:nil states:0xffffffffU];
         if (!monitor) return 1;
 
         dispatch_queue_t q = dispatch_queue_create("me.fedorovskyi.antumbra.lated", DISPATCH_QUEUE_CONCURRENT);
         [monitor setHandler:^(NSDictionary *info) {
+            NSString *displayID = [info objectForKey:NSSTR("SBApplicationStateDisplayIDKey")];
+            if (!bundle_id_is_blacklisted(displayID)) return;
             NSNumber *pidNum = [info objectForKey:NSSTR("SBApplicationStateProcessIDKey")];
             NSNumber *stNum = [info objectForKey:NSSTR("SBApplicationStateKey")];
             if (!pidNum || !stNum) return;

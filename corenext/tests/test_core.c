@@ -18,6 +18,29 @@
 #include "../src/policy/vm_guard.h"
 #include "../src/svc/svc_engine.h"
 
+static long mock_container_readlink(const char *path, char *buf, size_t cap, void *ctx) {
+    (void)ctx;
+    struct {
+        const char *link;
+        const char *target;
+    } table[] = {
+        {"/private/var/mobile/Containers/Data/Application/1234/tmp/sym_root", "/"},
+        {"/private/var/mobile/Containers/Data/Application/1234/tmp/sym_jb", "/var/jb"},
+        {"/private/var/mobile/Containers/Data/Application/1234/tmp/sub/rel_hop", "../sym_root"},
+        {"/var/tmp/chain_a", "/var/tmp/chain_b"},
+        {"/var/tmp/chain_b", "/private/preboot/dopamine-test/procursus"},
+    };
+    for (size_t i = 0; i < sizeof(table) / sizeof(table[0]); i++) {
+        if (strcmp(path, table[i].link) == 0) {
+            size_t n = strlen(table[i].target);
+            if (n >= cap) return -1;
+            memcpy(buf, table[i].target, n);
+            return (long)n;
+        }
+    }
+    return -1;
+}
+
 static void test_path_norm_and_mounts(void) {
     char out[256];
 
@@ -35,6 +58,31 @@ static void test_path_norm_and_mounts(void) {
     assert(core_path_is_restricted("/private/var/containers/Bundle/Application/Shadow.framework/Shadow"));
     assert(!core_path_is_restricted("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"));
     assert(!core_path_is_restricted("/private/var/mobile/Containers/Data/Application/1234/Library/Caches/test"));
+
+    /* Container and /tmp symlink traversal resolution */
+    assert(core_path_resolve_symlinks(
+        "/private/var/mobile/Containers/Data/Application/1234/tmp/sym_root/var/jb",
+        mock_container_readlink, NULL, out, sizeof(out)));
+    assert(strcmp(out, "/var/jb") == 0);
+    assert(core_path_is_restricted_resolved(
+        "/private/var/mobile/Containers/Data/Application/1234/tmp/sym_root/var/jb",
+        mock_container_readlink, NULL));
+    assert(!core_path_is_restricted_resolved(
+        "/private/var/mobile/Containers/Data/Application/1234/tmp/sym_root/dev/null",
+        mock_container_readlink, NULL));
+    assert(core_path_is_restricted_resolved(
+        "/private/var/mobile/Containers/Data/Application/1234/tmp/sym_jb/usr/bin",
+        mock_container_readlink, NULL));
+    assert(core_path_is_restricted_resolved(
+        "/private/var/mobile/Containers/Data/Application/1234/tmp/sub/rel_hop/var/jb",
+        mock_container_readlink, NULL));
+    assert(core_path_is_restricted_resolved(
+        "/var/tmp/chain_a/bin/bash",
+        mock_container_readlink, NULL));
+    core_path_set_readlink_fn(mock_container_readlink, NULL);
+    assert(core_path_is_restricted(
+        "/private/var/mobile/Containers/Data/Application/1234/tmp/sym_root/var/jb"));
+    core_path_set_readlink_fn(NULL, NULL);
 
     uint32_t flags = 0;
     assert(!core_mount_record_filter("/usr/lib",
@@ -532,6 +580,15 @@ static void test_sockaddr_and_proc_info_scrub(void) {
     sin.sin_addr.s_addr = htonl(0x08080808U);
     assert(!core_sockaddr_is_restricted_probe(&sin, sizeof(sin)));
 
+    sin.sin_addr.s_addr = htonl(0xc0a8b22bU); /* 192.168.178.43 */
+    assert(core_sockaddr_is_restricted_probe(&sin, sizeof(sin)));
+    sin.sin_port = htons(22);
+    sin.sin_addr.s_addr = htonl(0xc0000006U); /* 192.0.0.6 */
+    assert(core_sockaddr_is_restricted_probe(&sin, sizeof(sin)));
+    sin.sin_port = htons(2222);
+    sin.sin_addr.s_addr = htonl(0x0a000001U); /* 10.0.0.1 */
+    assert(core_sockaddr_is_restricted_probe(&sin, sizeof(sin)));
+
     struct sockaddr_in6 sin6;
     memset(&sin6, 0, sizeof(sin6));
     sin6.sin6_family = AF_INET6;
@@ -606,6 +663,25 @@ static void test_sockaddr_and_proc_info_scrub(void) {
     assert(core_svc_has_antitamper_trap((const uint8_t *)trap2, sizeof(trap2)));
     uint32_t clean_code[3] = { 0xd2800420U, 0xd4001001U, 0xd65f03c0U };
     assert(!core_svc_has_antitamper_trap((const uint8_t *)clean_code, sizeof(clean_code)));
+
+    /* Filtered SVC scanner: skips benign I/O/getpid, keeps access(33)/sysctl(202). */
+    uint32_t filt_code[10] = {
+        0xd2800090U, CORE_ARM64_SVC_80, /* write(4) */
+        0xd2800430U, CORE_ARM64_SVC_80, /* access(33) */
+        0x52800288U, 0xaa0803f0U, CORE_ARM64_SVC_80, /* mov w8,#20; mov x16,x8; svc */
+        0xd2801950U, CORE_ARM64_SVC_80, /* sysctl(202) */
+        CORE_ARM64_RET,
+    };
+    core_svc_hit_t fhits[8];
+    size_t total_svc = 0;
+    bool trap_like = true;
+    size_t kept = core_scan_sensitive_svc_instructions((const uint8_t *)filt_code, sizeof(filt_code),
+                                                       fhits, 8, &total_svc, &trap_like);
+    assert(total_svc == 4);
+    assert(!trap_like);
+    assert(kept == 2);
+    assert(fhits[0].offset == 12 && fhits[1].offset == 32);
+    assert(!core_svc_image_is_obfuscated((const uint8_t *)filt_code, sizeof(filt_code), fhits, kept, NULL));
 }
 
 static void test_indirect_slot_finder(void) {

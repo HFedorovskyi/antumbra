@@ -2,11 +2,20 @@
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
 
 static char g_runtime_jb_root[512];
 static size_t g_runtime_jb_root_len = 0;
+
+static core_readlink_fn g_readlink_fn = NULL;
+static void *g_readlink_ctx = NULL;
+
+void core_path_set_readlink_fn(core_readlink_fn readlink_fn, void *ctx) {
+    __atomic_store_n(&g_readlink_ctx, ctx, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_readlink_fn, readlink_fn, __ATOMIC_RELEASE);
+}
 
 #define CORE_MAX_DYNAMIC_HIDDEN 96U
 static char g_dynamic_hidden_paths[CORE_MAX_DYNAMIC_HIDDEN][512];
@@ -107,12 +116,7 @@ bool core_path_normalize(const char *in_path, char *out, size_t out_cap) {
     return true;
 }
 
-bool core_path_is_restricted(const char *raw_path) {
-    char norm[1024];
-    if (!core_path_normalize(raw_path, norm, sizeof(norm))) {
-        return false;
-    }
-
+static bool path_is_restricted_normalized(const char *norm) {
     const char *canonical = norm;
     if (starts_with_prefix(norm, "/private/var")) {
         /* Map /private/var/... -> /var/... view for unified prefix checks too. */
@@ -167,6 +171,136 @@ bool core_path_is_restricted(const char *raw_path) {
     }
 
     return false;
+}
+
+static const char *find_symlink_probe_anchor(const char *norm) {
+    const char *c = strstr(norm, "/Containers/Data/");
+    size_t skip_after = 0;
+    if (c != NULL) {
+        skip_after = strlen("/Containers/Data/");
+    } else if ((c = strstr(norm, "/Containers/Shared/")) != NULL) {
+        skip_after = strlen("/Containers/Shared/");
+    }
+    if (c != NULL) {
+        const char *p = c + skip_after;
+        /* Skip <category>/<uuid> so we only probe writable paths inside the container. */
+        for (int i = 0; i < 2; i++) {
+            const char *slash = strchr(p, '/');
+            if (!slash || slash[1] == '\0') return NULL;
+            p = slash + 1;
+        }
+        return p - 1; /* points to '/' before first mutable component */
+    }
+
+    static const char *const tmp_roots[] = {
+        "/private/var/tmp/",
+        "/var/tmp/",
+        "/private/tmp/",
+        "/tmp/",
+    };
+    for (size_t i = 0; i < sizeof(tmp_roots) / sizeof(tmp_roots[0]); i++) {
+        size_t len = strlen(tmp_roots[i]);
+        if (strncmp(norm, tmp_roots[i], len) == 0 && norm[len] != '\0') {
+            return norm + len - 1; /* points to '/' before first child */
+        }
+    }
+    return NULL;
+}
+
+bool core_path_resolve_symlinks(const char *raw_path, core_readlink_fn readlink_fn,
+                                void *ctx, char *out, size_t out_cap) {
+    if (!out || out_cap < 2) return false;
+
+    char cur[1024];
+    if (!core_path_normalize(raw_path, cur, sizeof(cur))) {
+        out[0] = '\0';
+        return false;
+    }
+
+    bool expanded_any = false;
+    if (readlink_fn && !path_is_restricted_normalized(cur)) {
+        for (int hop = 0; hop < 4; hop++) {
+            const char *anchor = find_symlink_probe_anchor(cur);
+            if (!anchor || anchor[0] != '/' || anchor[1] == '\0') break;
+
+            const char *cursor = anchor + 1;
+            bool expanded_hop = false;
+            char probe_buf[1024];
+            char link_buf[1024];
+
+            for (int probe = 0; probe < 8 && *cursor != '\0'; probe++) {
+                const char *next_slash = strchr(cursor, '/');
+                size_t comp_end = next_slash ? (size_t)(next_slash - cur) : strlen(cur);
+                if (comp_end == 0 || comp_end >= sizeof(probe_buf)) break;
+
+                memcpy(probe_buf, cur, comp_end);
+                probe_buf[comp_end] = '\0';
+
+                long n = readlink_fn(probe_buf, link_buf, sizeof(link_buf) - 1, ctx);
+                if (n > 0 && (size_t)n < sizeof(link_buf)) {
+                    link_buf[n] = '\0';
+                    const char *tail = cur + comp_end;
+                    char raw_next[1536];
+                    int wrote = -1;
+                    if (link_buf[0] == '/') {
+                        wrote = snprintf(raw_next, sizeof(raw_next), "%s%s", link_buf, tail);
+                    } else {
+                        size_t parent_len = (size_t)(cursor - cur - 1);
+                        if (parent_len == 0) {
+                            wrote = snprintf(raw_next, sizeof(raw_next), "/%s%s", link_buf, tail);
+                        } else {
+                            wrote = snprintf(raw_next, sizeof(raw_next), "%.*s/%s%s",
+                                             (int)parent_len, cur, link_buf, tail);
+                        }
+                    }
+                    if (wrote <= 0 || (size_t)wrote >= sizeof(raw_next)) break;
+                    if (!core_path_normalize(raw_next, cur, sizeof(cur))) break;
+                    expanded_any = true;
+                    expanded_hop = true;
+                    break;
+                }
+
+                if (!next_slash) break;
+                cursor = next_slash + 1;
+            }
+
+            if (!expanded_hop || path_is_restricted_normalized(cur)) {
+                break;
+            }
+        }
+    }
+
+    size_t clen = strlen(cur);
+    if (clen >= out_cap) {
+        out[0] = '\0';
+        return false;
+    }
+    memcpy(out, cur, clen + 1);
+    return expanded_any;
+}
+
+bool core_path_is_restricted_resolved(const char *raw_path, core_readlink_fn readlink_fn,
+                                      void *ctx) {
+    char norm[1024];
+    if (!core_path_normalize(raw_path, norm, sizeof(norm))) {
+        return false;
+    }
+    if (path_is_restricted_normalized(norm)) {
+        return true;
+    }
+    if (readlink_fn) {
+        char resolved[1024];
+        if (core_path_resolve_symlinks(norm, readlink_fn, ctx, resolved, sizeof(resolved))) {
+            return path_is_restricted_normalized(resolved);
+        }
+    }
+    return false;
+}
+
+bool core_path_is_restricted(const char *raw_path) {
+    core_readlink_fn fn = __atomic_load_n(&g_readlink_fn, __ATOMIC_ACQUIRE);
+    void *ctx = fn ? __atomic_load_n(&g_readlink_ctx, __ATOMIC_RELAXED) : NULL;
+    return core_path_is_restricted_resolved(raw_path, fn, ctx);
 }
 
 bool core_mount_record_filter(const char *mnt_on, const char *mnt_from,
@@ -259,6 +393,16 @@ static bool is_restricted_probe_port(uint16_t port_host) {
            port_host == 27042 || port_host == 27043;
 }
 
+static bool is_local_or_private_ipv4(uint32_t ip) {
+    return ((ip >> 24) == 127U) || (ip == 0U) ||
+           ((ip >> 24) == 10U) ||
+           ((ip & 0xfff00000U) == 0xac100000U) ||
+           ((ip & 0xffff0000U) == 0xc0a80000U) ||
+           ((ip & 0xffff0000U) == 0xa9fe0000U) ||
+           ((ip & 0xffc00000U) == 0x64400000U) ||
+           ((ip & 0xffffff00U) == 0xc0000000U);
+}
+
 bool core_sockaddr_is_restricted_probe(const void *addr, uint32_t addrlen) {
     if (!addr || addrlen < sizeof(struct sockaddr_in)) return false;
     const struct sockaddr *sa = (const struct sockaddr *)addr;
@@ -266,8 +410,7 @@ bool core_sockaddr_is_restricted_probe(const void *addr, uint32_t addrlen) {
         struct sockaddr_in sin;
         memcpy(&sin, addr, sizeof(sin));
         if (!is_restricted_probe_port(ntohs(sin.sin_port))) return false;
-        uint32_t ip = ntohl(sin.sin_addr.s_addr);
-        return ((ip >> 24) == 127U) || (ip == 0U);
+        return is_local_or_private_ipv4(ntohl(sin.sin_addr.s_addr));
     }
     if (sa->sa_family == AF_INET6 && addrlen >= sizeof(struct sockaddr_in6)) {
         struct sockaddr_in6 sin6;
@@ -278,10 +421,15 @@ bool core_sockaddr_is_restricted_probe(const void *addr, uint32_t addrlen) {
         if (memcmp(b, zeros15, 15) == 0 && (b[15] == 0 || b[15] == 1)) {
             return true; /* :: or ::1 */
         }
-        /* ::ffff:127.x.x.x */
+        if ((b[0] == 0xfe && (b[1] & 0xc0) == 0x80) || ((b[0] & 0xfe) == 0xfc)) {
+            return true; /* fe80::/10 or fc00::/7 */
+        }
+        /* ::ffff:<v4> */
         static const uint8_t v4map[12] = {0,0,0,0, 0,0,0,0, 0,0,0xff,0xff};
-        if (memcmp(b, v4map, 12) == 0 && b[12] == 127) {
-            return true;
+        if (memcmp(b, v4map, 12) == 0) {
+            uint32_t mapped_ip = ((uint32_t)b[12] << 24) | ((uint32_t)b[13] << 16) |
+                                 ((uint32_t)b[14] << 8) | (uint32_t)b[15];
+            if (is_local_or_private_ipv4(mapped_ip)) return true;
         }
     }
     return false;

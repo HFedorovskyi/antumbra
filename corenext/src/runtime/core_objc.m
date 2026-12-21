@@ -1,6 +1,7 @@
 #import "core_objc.h"
 
 #import <Foundation/Foundation.h>
+#include <dlfcn.h>
 #include <mach-o/dyld.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
@@ -8,6 +9,9 @@
 #include <pthread.h>
 #include <stdatomic.h>
 #include <string.h>
+#include <unistd.h>
+
+extern void core_next_flush_diag_now(void);
 
 #include "../../include/core_pac.h"
 #include "../policy/path_norm.h"
@@ -63,8 +67,15 @@ static NSBundle *(*orig_bundleWithIdentifier)(id, SEL, NSString *);
 static NSBundle *(*orig_bundleForClass)(id, SEL, Class);
 static id (*orig_objectForInfoKey)(id, SEL, NSString *);
 static BOOL (*orig_canOpenURL)(id, SEL, NSURL *);
+static BOOL (*orig_lsw_can_open_url)(id, SEL, NSURL *);
+static BOOL (*orig_lsw_avail_err)(id, SEL, NSURL *, NSError *__autoreleasing *);
+static BOOL (*orig_lsw_avail_priv_err)(id, SEL, NSURL *, BOOL, NSError *__autoreleasing *);
+static BOOL (*orig_lsw_avail_common_err)(id, SEL, NSURL *, BOOL, NSError *__autoreleasing *);
+static NSArray *(*orig_lsw_apps_for_scheme)(id, SEL, NSString *);
+static NSURL *(*orig_lsw_url_override)(id, SEL, NSURL *);
 static void (*orig_setDelegate)(id, SEL, id);
 static _Atomic bool g_uikit_url_installed = false;
+static _Atomic bool g_lsw_installed = false;
 static _Atomic bool g_delegate_guard_installed = false;
 static _Atomic bool g_cluster_rt_seen = false;
 static _Atomic bool g_objc_guard_a_installed = false;
@@ -471,12 +482,110 @@ static BOOL is_jb_scheme(NSString *scheme) {
            [low isEqualToString:@"activator"] || [low isEqualToString:@"santander"];
 }
 
+static BOOL is_jb_url(NSURL *url) {
+    if (!url) return NO;
+    if (is_jb_scheme([url scheme])) return YES;
+    NSString *abs = [[url absoluteString] lowercaseString];
+    if (abs && [abs hasPrefix:@"apple-magnifier://install"]) return YES;
+    return NO;
+}
+
 static BOOL hook_canOpenURL(id self, SEL _cmd, NSURL *url) {
-    if (url && is_jb_scheme([url scheme])) {
+    if (url && access("/tmp/cn_trace_api", F_OK) == 0) {
+        const char *sc = [[url absoluteString] UTF8String];
+        objc_logf("TR_URL", sc ? sc : "?");
+        core_next_flush_diag_now();
+    }
+    if (is_jb_url(url)) {
         objc_logf("BLOCK_URL", [[url scheme] UTF8String]);
         return NO;
     }
     return orig_canOpenURL(self, _cmd, url);
+}
+
+static BOOL hook_lsw_can_open_url(id self, SEL _cmd, NSURL *url) {
+    if (url && access("/tmp/cn_trace_api", F_OK) == 0) {
+        const char *us = [[url absoluteString] UTF8String];
+        objc_logf("TR_LSW_URL", us ? us : "?");
+        core_next_flush_diag_now();
+    }
+    if (is_jb_url(url)) {
+        objc_logf("BLOCK_LSW_URL", [[url absoluteString] UTF8String]);
+        return NO;
+    }
+    return orig_lsw_can_open_url ? orig_lsw_can_open_url(self, _cmd, url) : NO;
+}
+
+static BOOL hook_lsw_avail_err(id self, SEL _cmd, NSURL *url, NSError *__autoreleasing *err) {
+    if (is_jb_url(url)) {
+        objc_logf("BLOCK_LSW_AVAIL2", [[url absoluteString] UTF8String]);
+        if (err) {
+            *err = [NSError errorWithDomain:NSOSStatusErrorDomain code:-10814 userInfo:nil];
+        }
+        return NO;
+    }
+    return orig_lsw_avail_err ? orig_lsw_avail_err(self, _cmd, url, err) : NO;
+}
+
+static BOOL hook_lsw_avail_priv_err(id self, SEL _cmd, NSURL *url, BOOL priv, NSError *__autoreleasing *err) {
+    if (is_jb_url(url)) {
+        objc_logf("BLOCK_LSW_AVAIL3", [[url absoluteString] UTF8String]);
+        if (err) {
+            *err = [NSError errorWithDomain:NSOSStatusErrorDomain code:-10814 userInfo:nil];
+        }
+        return NO;
+    }
+    BOOL orig_ok = orig_lsw_avail_priv_err ? orig_lsw_avail_priv_err(self, _cmd, url, priv, err) : NO;
+    if (url && access("/tmp/cn_trace_api", F_OK) == 0) {
+        NSError *oe = err ? *err : nil;
+        char msg[256];
+        snprintf(msg, sizeof(msg), "url=%.120s priv=%d orig=%d err=%s/%ld",
+                 [[url absoluteString] UTF8String], (int)priv, (int)orig_ok,
+                 oe ? [[oe domain] UTF8String] : "nil", oe ? (long)[oe code] : 0L);
+        objc_logf("TR_LSW_AVAIL3", msg);
+        core_next_flush_diag_now();
+    }
+    return orig_ok;
+}
+
+static BOOL hook_lsw_avail_common_err(id self, SEL _cmd, NSURL *url, BOOL priv, NSError *__autoreleasing *err) {
+    if (is_jb_url(url)) {
+        objc_logf("BLOCK_LSW_COMMON", [[url absoluteString] UTF8String]);
+        if (err) {
+            *err = [NSError errorWithDomain:NSOSStatusErrorDomain code:-10814 userInfo:nil];
+        }
+        return NO;
+    }
+    return orig_lsw_avail_common_err ? orig_lsw_avail_common_err(self, _cmd, url, priv, err) : NO;
+}
+
+static NSArray *hook_lsw_apps_for_scheme(id self, SEL _cmd, NSString *scheme) {
+    if (scheme && access("/tmp/cn_trace_api", F_OK) == 0) {
+        objc_logf("TR_LSW_SCH", [scheme UTF8String]);
+        core_next_flush_diag_now();
+    }
+    if (is_jb_scheme(scheme)) {
+        objc_logf("BLOCK_LSW_SCH", [scheme UTF8String]);
+        return @[];
+    }
+    return orig_lsw_apps_for_scheme ? orig_lsw_apps_for_scheme(self, _cmd, scheme) : @[];
+}
+
+static NSURL *hook_lsw_url_override(id self, SEL _cmd, NSURL *url) {
+    NSURL *oret = orig_lsw_url_override ? orig_lsw_url_override(self, _cmd, url) : url;
+    if (url && access("/tmp/cn_trace_api", F_OK) == 0) {
+        char msg[256];
+        snprintf(msg, sizeof(msg), "in=%.100s orig=%.100s",
+                 [[url absoluteString] UTF8String],
+                 oret ? [[oret absoluteString] UTF8String] : "nil");
+        objc_logf("TR_LSW_OVR", msg);
+        core_next_flush_diag_now();
+    }
+    if (is_jb_url(url)) {
+        objc_logf("BLOCK_LSW_OVR", [[url absoluteString] UTF8String]);
+        return url;
+    }
+    return oret;
 }
 
 static void unmask_ascii_cstr(const uint8_t *enc, size_t len, char *out) {
@@ -764,6 +873,286 @@ static void try_install_wk_cookie_adapter(void) {
     }
 }
 
+static id (*orig_diag_alert)(id, SEL, NSString *, NSString *, NSInteger);
+static void (*orig_diag_present)(id, SEL, id, BOOL, id);
+static void (*orig_diag_set_root)(id, SEL, id);
+static void (*orig_diag_appear)(id, SEL, BOOL);
+static void (*orig_diag_attest_gen)(id, SEL, id);
+static void (*orig_diag_attest_key)(id, SEL, id, id, id);
+static id (*orig_diag_cause_init)(id, SEL, id);
+static _Atomic bool g_diag_cause_installed = false;
+static BOOL (*orig_diag_la_can_eval)(id, SEL, NSInteger, NSError *__autoreleasing *);
+static _Atomic bool g_diag_la_installed = false;
+static void (*orig_diag_post_notif)(id, SEL, NSNotificationName, id, NSDictionary *);
+static id (*orig_diag_nserror_init)(id, SEL, NSErrorDomain, NSInteger, NSDictionary *);
+static id (*orig_diag_timer)(id, SEL, NSTimeInterval, BOOL, id);
+
+static uint64_t diag_fnv1a64(const char *s) {
+    uint64_t h = 0xcbf29ce484222325ULL;
+    while (*s) {
+        h ^= (uint8_t)*s++;
+        h *= 0x100000001b3ULL;
+    }
+    return h;
+}
+
+static void log_ui_stack_line(const char *tag, const char *detail) {
+    char bt[256] = {0};
+    NSArray<NSNumber *> *addrs = [NSThread callStackReturnAddresses];
+    size_t pos = 0;
+    NSUInteger lim = [addrs count] < 7 ? [addrs count] : 7;
+    for (NSUInteger i = 1; i < lim && pos + 32 < sizeof(bt); i++) {
+        uintptr_t p = (uintptr_t)[addrs[i] unsignedLongLongValue];
+        Dl_info di;
+        memset(&di, 0, sizeof(di));
+        if (dladdr((const void *)p, &di) && di.dli_fname && di.dli_fbase) {
+            const char *bn = strrchr(di.dli_fname, '/');
+            bn = bn ? bn + 1 : di.dli_fname;
+            uintptr_t off = p - (uintptr_t)di.dli_fbase;
+            int w = snprintf(bt + pos, sizeof(bt) - pos, "%s%s+0x%lx",
+                             pos > 0 ? " < " : "", bn, (unsigned long)off);
+            if (w > 0) pos += (size_t)w;
+        }
+    }
+    char full[CORE_DIAG_LINE_MAX];
+    snprintf(full, sizeof(full), "%s | bt=[%s]", detail ? detail : "", bt);
+    objc_logf(tag, full);
+    core_next_flush_diag_now();
+}
+
+static id hook_diag_alert(id self, SEL _cmd, NSString *title, NSString *msg, NSInteger style) {
+    char buf[256];
+    const char *ts = title ? [title UTF8String] : "(nil)";
+    const char *ms = msg ? [msg UTF8String] : "(nil)";
+    snprintf(buf, sizeof(buf), "style=%ld title=\"%.80s\" msg=\"%.100s\"", (long)style, ts ? ts : "", ms ? ms : "");
+    log_ui_stack_line("DIAG_ALERT", buf);
+    return orig_diag_alert ? orig_diag_alert(self, _cmd, title, msg, style) : nil;
+}
+
+static void hook_diag_present(id self, SEL _cmd, id vc, BOOL anim, id comp) {
+    const char *sc = self ? class_getName(object_getClass(self)) : "?";
+    const char *vc_cls = vc ? class_getName(object_getClass(vc)) : "(nil)";
+    char buf[160];
+    snprintf(buf, sizeof(buf), "host=%s vc=%s", sc ? sc : "?", vc_cls ? vc_cls : "?");
+    log_ui_stack_line("DIAG_PRESENT", buf);
+    if (orig_diag_present) orig_diag_present(self, _cmd, vc, anim, comp);
+}
+
+static void collect_view_texts(id view, NSMutableString *out, int depth) {
+    if (!view || depth > 5 || [out length] > 180) return;
+    SEL textSel = sel_registerName("text");
+    if ([view respondsToSelector:textSel]) {
+        id txt = ((id (*)(id, SEL))objc_msgSend)(view, textSel);
+        if ([txt isKindOfClass:[NSString class]] && [(NSString *)txt length] > 0) {
+            if ([out length] > 0) [out appendString:@" | "];
+            NSString *s = (NSString *)txt;
+            if ([s length] > 60) s = [s substringToIndex:60];
+            [out appendString:s];
+        }
+    }
+    id subviews = ((id (*)(id, SEL))objc_msgSend)(view, sel_registerName("subviews"));
+    if ([subviews isKindOfClass:[NSArray class]]) {
+        for (id sv in (NSArray *)subviews) {
+            collect_view_texts(sv, out, depth + 1);
+            if ([out length] > 180) break;
+        }
+    }
+}
+
+static void hook_diag_appear(id self, SEL _cmd, BOOL anim) {
+    if (orig_diag_appear) orig_diag_appear(self, _cmd, anim);
+    const char *sc = self ? class_getName(object_getClass(self)) : "?";
+    NSMutableString *info = [NSMutableString stringWithFormat:@"vc=%s", sc ? sc : "?"];
+    id children = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("childViewControllers"));
+    if ([children isKindOfClass:[NSArray class]] && [(NSArray *)children count] > 0) {
+        id c0 = [(NSArray *)children objectAtIndex:0];
+        const char *c0c = c0 ? class_getName(object_getClass(c0)) : "?";
+        [info appendFormat:@" child0=%s", c0c ? c0c : "?"];
+    }
+    id v = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("viewIfLoaded"));
+    if (v) {
+        NSMutableString *texts = [NSMutableString string];
+        collect_view_texts(v, texts, 0);
+        if ([texts length] > 0) [info appendFormat:@" texts=[%@]", texts];
+    }
+    objc_logf("DIAG_APPEAR", [info UTF8String]);
+    core_next_flush_diag_now();
+}
+
+static void hook_diag_set_root(id self, SEL _cmd, id vc) {
+    (void)self;
+    const char *vc_cls = vc ? class_getName(object_getClass(vc)) : "(nil)";
+    char buf[160];
+    snprintf(buf, sizeof(buf), "vc=%s", vc_cls ? vc_cls : "?");
+    log_ui_stack_line("DIAG_ROOTVC", buf);
+    if (orig_diag_set_root) orig_diag_set_root(self, _cmd, vc);
+}
+
+static void hook_diag_attest_gen(id self, SEL _cmd, id handler) {
+    log_ui_stack_line("DIAG_ATTEST_GEN", "generateKey");
+    if (orig_diag_attest_gen) orig_diag_attest_gen(self, _cmd, handler);
+}
+
+static void hook_diag_attest_key(id self, SEL _cmd, id keyId, id hash, id handler) {
+    log_ui_stack_line("DIAG_ATTEST_KEY", keyId ? [keyId description].UTF8String : "nil");
+    if (orig_diag_attest_key) orig_diag_attest_key(self, _cmd, keyId, hash, handler);
+}
+
+static id hook_diag_cause_init(id self, SEL _cmd, id cause) {
+    extern void core_diag_dump_swift_errs(void);
+    core_diag_dump_swift_errs();
+    const char *sc = self ? class_getName(object_getClass(self)) : "?";
+    const char *cc = cause ? class_getName(object_getClass(cause)) : "(nil)";
+    const char *cd = cause ? [[cause description] UTF8String] : "(nil)";
+    char buf[320];
+    snprintf(buf, sizeof(buf), "cls=%s ccls=%s cause=%.200s",
+             sc ? sc : "?", cc ? cc : "?", cd ? cd : "?");
+    log_ui_stack_line("DIAG_CAUSE", buf);
+    return orig_diag_cause_init ? orig_diag_cause_init(self, _cmd, cause) : self;
+}
+
+static BOOL hook_diag_la_can_eval(id self, SEL _cmd, NSInteger policy, NSError *__autoreleasing *errPtr) {
+    NSError *__autoreleasing localErr = nil;
+    NSError *__autoreleasing *targetErr = errPtr ? errPtr : &localErr;
+    BOOL ok = orig_diag_la_can_eval ? orig_diag_la_can_eval(self, _cmd, policy, targetErr) : NO;
+    NSError *e = *targetErr;
+    const char *ed = e ? [[e localizedDescription] UTF8String] : "(nil)";
+    char buf[256];
+    snprintf(buf, sizeof(buf), "policy=%ld ok=%d code=%ld err=%.160s",
+             (long)policy, (int)ok, e ? (long)[e code] : 0L, ed ? ed : "?");
+    log_ui_stack_line("DIAG_LA_EVAL", buf);
+    return ok;
+}
+
+static void hook_diag_post_notif(id self, SEL _cmd, NSNotificationName name, id obj, NSDictionary *info) {
+    const char *ns = name ? [name UTF8String] : "";
+    if (ns && (strstr(ns, "Passcode") || strstr(ns, "passcode") ||
+               strstr(ns, "Device") || strstr(ns, "Protect"))) {
+        log_ui_stack_line("DIAG_NOTIF", ns);
+    }
+    if (orig_diag_post_notif) orig_diag_post_notif(self, _cmd, name, obj, info);
+}
+
+static id hook_diag_timer(id self, SEL _cmd, NSTimeInterval ti, BOOL rep, id blk) {
+    char buf[96];
+    snprintf(buf, sizeof(buf), "ti=%.1f rep=%d", ti, (int)rep);
+    log_ui_stack_line("DIAG_TIMER", buf);
+    return orig_diag_timer ? orig_diag_timer(self, _cmd, ti, rep, blk) : nil;
+}
+
+static id hook_diag_nserror_init(id self, SEL _cmd, NSErrorDomain dom, NSInteger code, NSDictionary *info) {
+    id res = orig_diag_nserror_init ? orig_diag_nserror_init(self, _cmd, dom, code, info) : self;
+    const char *ds = dom ? [dom UTF8String] : "";
+    if (ds && (strstr(ds, "Authentication") || strstr(ds, "Identity") ||
+               strstr(ds, "Security") || strstr(ds, "Protect") || strstr(ds, "Health"))) {
+        char buf[256];
+        const char *desc = info && info[NSLocalizedDescriptionKey] ? [[info[NSLocalizedDescriptionKey] description] UTF8String] : "";
+        snprintf(buf, sizeof(buf), "dom=%.80s code=%ld desc=%.120s", ds, (long)code, desc ? desc : "");
+        log_ui_stack_line("DIAG_NSERR", buf);
+    }
+    return res;
+}
+
+static void try_install_diag_cause(void) {
+    if (access("/tmp/cn_diag_cause", F_OK) != 0) return;
+    if (!atomic_load_explicit(&g_diag_la_installed, memory_order_acquire)) {
+        Class la = objc_getClass("LAContext");
+        if (la) {
+            bool lexp = false;
+            if (atomic_compare_exchange_strong(&g_diag_la_installed, &lexp, true)) {
+                swizzle_method(la, sel_registerName("canEvaluatePolicy:error:"),
+                               (IMP)hook_diag_la_can_eval, (IMP *)&orig_diag_la_can_eval, false);
+                objc_logf("DIAG_LA_HOOKED", "LAContext");
+            }
+        }
+    }
+    if (atomic_load_explicit(&g_diag_cause_installed, memory_order_acquire)) return;
+    unsigned int ncls = 0;
+    Class *cls_list = objc_copyClassList(&ncls);
+    if (!cls_list) return;
+    SEL sel = sel_registerName("initWithCause:");
+    for (unsigned int i = 0; i < ncls; i++) {
+        const char *nm = class_getName(cls_list[i]);
+        if (!nm) continue;
+        uint64_t h = diag_fnv1a64(nm);
+        if (h == 0x44fbd9e601e224c4ULL) {
+            if (class_getInstanceMethod(cls_list[i], sel)) {
+                bool exp = false;
+                if (atomic_compare_exchange_strong(&g_diag_cause_installed, &exp, true)) {
+                    swizzle_method(cls_list[i], sel,
+                                   (IMP)hook_diag_cause_init, (IMP *)&orig_diag_cause_init, false);
+                    objc_logf("DIAG_CAUSE_HOOKED", nm);
+                }
+            }
+            break;
+        }
+    }
+    free(cls_list);
+}
+
+void core_objc_install_ui_diag(void) {
+    Class ac = objc_getClass("UIAlertController");
+    if (ac) {
+        swizzle_method(ac, @selector(alertControllerWithTitle:message:preferredStyle:),
+                       (IMP)hook_diag_alert, (IMP *)&orig_diag_alert, true);
+    }
+    Class uivc = objc_getClass("UIViewController");
+    if (uivc) {
+        swizzle_method(uivc, @selector(presentViewController:animated:completion:),
+                       (IMP)hook_diag_present, (IMP *)&orig_diag_present, false);
+        swizzle_method(uivc, sel_registerName("viewDidAppear:"),
+                       (IMP)hook_diag_appear, (IMP *)&orig_diag_appear, false);
+    }
+    Class uiwin = objc_getClass("UIWindow");
+    if (uiwin) {
+        swizzle_method(uiwin, @selector(setRootViewController:),
+                       (IMP)hook_diag_set_root, (IMP *)&orig_diag_set_root, false);
+    }
+    Class dca = objc_getClass("DCAppAttestService");
+    if (dca) {
+        swizzle_method(dca, sel_registerName("generateKeyWithCompletionHandler:"),
+                       (IMP)hook_diag_attest_gen, (IMP *)&orig_diag_attest_gen, false);
+        swizzle_method(dca, sel_registerName("attestKey:clientDataHash:completionHandler:"),
+                       (IMP)hook_diag_attest_key, (IMP *)&orig_diag_attest_key, false);
+    }
+    Class nsc = objc_getClass("NSNotificationCenter");
+    if (nsc) {
+        swizzle_method(nsc, @selector(postNotificationName:object:userInfo:),
+                       (IMP)hook_diag_post_notif, (IMP *)&orig_diag_post_notif, false);
+    }
+    Class nse = objc_getClass("NSError");
+    if (nse) {
+        swizzle_method(nse, @selector(initWithDomain:code:userInfo:),
+                       (IMP)hook_diag_nserror_init, (IMP *)&orig_diag_nserror_init, false);
+    }
+    Class nst = objc_getClass("NSTimer");
+    if (nst) {
+        swizzle_method(nst, sel_registerName("scheduledTimerWithTimeInterval:repeats:block:"),
+                       (IMP)hook_diag_timer, (IMP *)&orig_diag_timer, true);
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (access("/tmp/corenext_diag.enable", F_OK) != 0) return;
+        Class uia = objc_getClass("UIApplication");
+        id app = uia ? ((id (*)(id, SEL))objc_msgSend)(uia, sel_registerName("sharedApplication")) : nil;
+        id scenes = app ? ((id (*)(id, SEL))objc_msgSend)(app, sel_registerName("connectedScenes")) : nil;
+        NSMutableString *texts = [NSMutableString string];
+        if (scenes) {
+            for (id sc in scenes) {
+                if (![sc respondsToSelector:sel_registerName("windows")]) continue;
+                id wins = ((id (*)(id, SEL))objc_msgSend)(sc, sel_registerName("windows"));
+                for (id w in wins) {
+                    id rvc = ((id (*)(id, SEL))objc_msgSend)(w, sel_registerName("rootViewController"));
+                    id rv = rvc ? ((id (*)(id, SEL))objc_msgSend)(rvc, sel_registerName("viewIfLoaded")) : nil;
+                    if (rv) collect_view_texts(rv, texts, 0);
+                }
+            }
+        }
+        objc_logf("DIAG_UI_5S", [texts length] > 0 ? [texts UTF8String] : "(empty)");
+        core_next_flush_diag_now();
+    });
+    try_install_diag_cause();
+}
+
 void core_objc_try_late_hooks(const char *loaded_path) {
     static _Atomic uint32_t g_late_scanned_cnt = 0;
     if (!loaded_path) {
@@ -790,12 +1179,48 @@ void core_objc_try_late_hooks(const char *loaded_path) {
         strstr(loaded_path, ".app/") != NULL) {
         try_install_wk_cookie_adapter();
     }
+    if (!atomic_load_explicit(&g_lsw_installed, memory_order_relaxed)) {
+        Class lsw = objc_getClass("LSApplicationWorkspace");
+        if (lsw) {
+            bool lsw_exp = false;
+            if (atomic_compare_exchange_strong(&g_lsw_installed, &lsw_exp, true)) {
+                swizzle_method(lsw, sel_registerName("isApplicationAvailableToOpenURL:"),
+                               (IMP)hook_lsw_can_open_url, (IMP *)&orig_lsw_can_open_url, false);
+                swizzle_method(lsw, sel_registerName("isApplicationAvailableToOpenURL:error:"),
+                               (IMP)hook_lsw_avail_err, (IMP *)&orig_lsw_avail_err, false);
+                swizzle_method(lsw, sel_registerName("isApplicationAvailableToOpenURL:includePrivateURLSchemes:error:"),
+                               (IMP)hook_lsw_avail_priv_err, (IMP *)&orig_lsw_avail_priv_err, false);
+                swizzle_method(lsw, sel_registerName("isApplicationAvailableToOpenURLCommon:includePrivateURLSchemes:error:"),
+                               (IMP)hook_lsw_avail_common_err, (IMP *)&orig_lsw_avail_common_err, false);
+                swizzle_method(lsw, sel_registerName("applicationsAvailableForHandlingURLScheme:"),
+                               (IMP)hook_lsw_apps_for_scheme, (IMP *)&orig_lsw_apps_for_scheme, false);
+                swizzle_method(lsw, sel_registerName("URLOverrideForURL:"),
+                               (IMP)hook_lsw_url_override, (IMP *)&orig_lsw_url_override, false);
+                if (access("/tmp/cn_trace_api", F_OK) == 0) {
+                    unsigned int mc = 0;
+                    Method *ms = class_copyMethodList(lsw, &mc);
+                    for (unsigned int i = 0; i < mc; i++) {
+                        const char *sn = sel_getName(method_getName(ms[i]));
+                        if (sn && (strstr(sn, "Available") || strstr(sn, "OpenURL") || strstr(sn, "URLOverride"))) {
+                            objc_logf("LSW_METH", sn);
+                        }
+                    }
+                    free(ms);
+                }
+                if (g_objc_diag) {
+                    core_diag_ring_push(g_objc_diag, "lsw_url_installed");
+                }
+            }
+        }
+    }
+    try_install_diag_cause();
     bool url_done = atomic_load_explicit(&g_uikit_url_installed, memory_order_relaxed);
+    bool lsw_done = atomic_load_explicit(&g_lsw_installed, memory_order_relaxed);
     bool guard_done = atomic_load_explicit(&g_delegate_guard_installed, memory_order_relaxed);
     bool ga_done = atomic_load_explicit(&g_objc_guard_a_installed, memory_order_relaxed);
     bool gb_done = atomic_load_explicit(&g_objc_guard_b_installed, memory_order_relaxed);
     bool wk_done = atomic_load_explicit(&g_wk_cookie_installed, memory_order_relaxed);
-    if (url_done && guard_done && ga_done && gb_done && wk_done) return;
+    if (url_done && lsw_done && guard_done && ga_done && gb_done && wk_done) return;
 
     Class ui_app = objc_getClass("UIApplication");
     static _Atomic int s_tries = 0;
@@ -826,6 +1251,16 @@ void core_objc_try_late_hooks(const char *loaded_path) {
             if (g_objc_diag) {
                 core_diag_ring_push(g_objc_diag, "delegate_guard_installed");
             }
+        }
+    }
+
+    static _Atomic bool g_diag_ui_installed = false;
+    if (access("/tmp/corenext_diag.enable", F_OK) == 0 &&
+        !atomic_load_explicit(&g_diag_ui_installed, memory_order_acquire)) {
+        bool uexp = false;
+        if (atomic_compare_exchange_strong(&g_diag_ui_installed, &uexp, true)) {
+            extern void core_objc_install_ui_diag(void);
+            core_objc_install_ui_diag();
         }
     }
 }

@@ -95,6 +95,113 @@ bool core_arm64_insn_reloc_safe(uint32_t insn) {
     return true;
 }
 
+static bool insn_is_branch_or_term(uint32_t insn) {
+    if (insn == CORE_ARM64_RET || insn == 0xd65f0fffU || insn == 0xd65f0bffU) return true;
+    if ((insn & 0x7c000000U) == 0x14000000U) return true; /* b / bl */
+    if ((insn & 0xfe000000U) == 0x54000000U) return true; /* b.cond */
+    if ((insn & 0x7e000000U) == 0x34000000U || (insn & 0x7e000000U) == 0x36000000U) return true; /* cbz/tbz */
+    if ((insn & 0xfffffc1fU) == 0xd61f0000U || (insn & 0xfffffc1fU) == 0xd63f0000U) return true; /* br/blr */
+    return false;
+}
+
+bool core_svc_extract_static_sysno(const uint8_t *code_buf, size_t code_size,
+                                   size_t svc_offset, int *out_sysno) {
+    if (!code_buf || (svc_offset & 3U) != 0 || svc_offset + 4 > code_size) return false;
+    if (read_u32_le(code_buf + svc_offset) != CORE_ARM64_SVC_80) return false;
+    for (size_t back = 1; back <= 4 && svc_offset >= back * 4; back++) {
+        uint32_t insn = read_u32_le(code_buf + svc_offset - back * 4);
+        if (insn_is_branch_or_term(insn)) break;
+        if ((insn & 0x7fe0001fU) == 0x52800010U) { /* movz w16/x16, #imm16, lsl #0 */
+            if (out_sysno) *out_sysno = (int)((insn >> 5) & 0xffffU);
+            return true;
+        }
+        /* Reject dynamic writes to x16/w16 before reaching a static movz. */
+        if ((insn & 0xffe0ffffU) == 0xaa0003f0U || /* mov x16, xN */
+            (insn & 0xffe0ffffU) == 0x2a0003f0U || /* mov w16, wN */
+            (insn & 0x7f80001fU) == 0x12800010U || /* movn w16/x16 */
+            (insn & 0x9f00001fU) == 0x90000010U || /* adrp x16 */
+            (insn & 0xffc0001fU) == 0xf9400010U || /* ldr x16, [...] */
+            (insn & 0xffc0001fU) == 0xb9400010U) { /* ldr w16, [...] */
+            return false;
+        }
+    }
+    return false;
+}
+
+bool core_svc_is_sensitive_sysno(int sysno) {
+    switch (sysno) {
+        case 2:   /* fork */
+        case 5:   /* open */
+        case 26:  /* ptrace */
+        case 33:  /* access */
+        case 39:  /* getppid */
+        case 58:  /* readlink */
+        case 59:  /* execve */
+        case 66:  /* vfork */
+        case 169: /* csops */
+        case 170: /* csops_audittoken */
+        case 202: /* sysctl */
+        case 216: /* open_dprotected_np */
+        case 244: /* posix_spawn */
+        case 274: /* sysctlbyname */
+        case 284: /* access_extended */
+        case 336: /* proc_info */
+        case 338: /* stat64 */
+        case 340: /* lstat64 */
+        case 345: /* statfs64 */
+        case 347: /* getfsstat64 */
+        case 381: /* __mac_syscall */
+        case 398: /* open_nocancel */
+        case 463: /* openat */
+        case 464: /* openat_nocancel */
+        case 466: /* faccessat */
+        case 469: /* fstatat64 */
+        case 473: /* readlinkat */
+            return true;
+        default:
+            return false;
+    }
+}
+
+size_t core_scan_sensitive_svc_instructions(const uint8_t *text_buf, size_t text_size,
+                                            core_svc_hit_t *hits, size_t max_hits,
+                                            size_t *out_total_svc,
+                                            bool *out_has_svc0_or_cff) {
+    if (out_total_svc) *out_total_svc = 0;
+    if (out_has_svc0_or_cff) *out_has_svc0_or_cff = false;
+    if (!text_buf || text_size < 4) return 0;
+
+    size_t total = 0;
+    size_t kept = 0;
+    bool trap_like = false;
+    for (size_t off = 0; off + 4 <= text_size; off += 4) {
+        uint32_t insn = read_u32_le(text_buf + off);
+        if (insn != CORE_ARM64_SVC_0 && insn != CORE_ARM64_SVC_80) continue;
+        total++;
+        if (insn == CORE_ARM64_SVC_0) {
+            trap_like = true;
+            continue;
+        }
+        if (off >= 4 && (read_u32_le(text_buf + off - 4) & 0xfc000000u) == 0x14000000u) {
+            trap_like = true;
+            continue;
+        }
+        int sysno = -1;
+        if (core_svc_extract_static_sysno(text_buf, text_size, off, &sysno) &&
+            core_svc_is_sensitive_sysno(sysno)) {
+            if (hits && kept < max_hits) {
+                hits[kept].offset = off;
+                hits[kept].insn = insn;
+                hits[kept].is_svc_0 = false;
+            }
+            kept++;
+        }
+    }
+    if (out_total_svc) *out_total_svc = total;
+    if (out_has_svc0_or_cff) *out_has_svc0_or_cff = trap_like;
+    return kept;
+}
+
 bool core_svc_image_is_obfuscated(const uint8_t *code_buf, size_t code_size,
                                   const core_svc_hit_t *hits, size_t n,
                                   size_t *out_off) {
