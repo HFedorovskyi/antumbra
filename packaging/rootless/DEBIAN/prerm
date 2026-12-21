@@ -1,0 +1,50 @@
+#!/bin/sh
+set -e
+
+BASEBIN="/var/jb/basebin"
+if [ ! -d "$BASEBIN" ]; then
+    for cand in /private/preboot/*/dopamine-*/procursus/basebin; do
+        if [ -d "$cand" ]; then
+            BASEBIN="$cand"
+            break
+        fi
+    done
+fi
+JBCTL="$BASEBIN/jbctl"
+
+case "$1" in
+    remove|purge)
+        JBROOT_DIR="${BASEBIN%/basebin}"
+        LCTL=""
+        if [ -x "$JBROOT_DIR/usr/bin/launchctl" ]; then
+            LCTL="$JBROOT_DIR/usr/bin/launchctl"
+        elif command -v launchctl >/dev/null 2>&1; then
+            LCTL="launchctl"
+        fi
+        for lbl in com.antumbra.sync com.antumbra.lated; do
+            plist="$JBROOT_DIR/Library/LaunchDaemons/${lbl}.plist"
+            if [ -f "$plist" ] && [ -n "$LCTL" ]; then
+                "$LCTL" bootout "system/${lbl}" >/dev/null 2>&1 || true
+                "$LCTL" unload "$plist" >/dev/null 2>&1 || true
+            fi
+        done
+        killall -9 antumbra-lated >/dev/null 2>&1 || true
+        if [ -f "$BASEBIN/systemhook.dylib.orig" ]; then
+            cp -p "$BASEBIN/systemhook.dylib.orig" "$BASEBIN/systemhook.dylib.rest"
+            chmod 755 "$BASEBIN/systemhook.dylib.rest"
+            mv -f "$BASEBIN/systemhook.dylib.rest" "$BASEBIN/systemhook.dylib"
+            if [ -x "$JBCTL" ] && command -v ldid >/dev/null 2>&1; then
+                for h in $(ldid -h "$BASEBIN/systemhook.dylib" 2>/dev/null | sed -n 's/^CDHash=//p' | cut -c1-40); do
+                    "$JBCTL" trustcache add "$h" >/dev/null 2>&1 || true
+                done
+            fi
+        fi
+        rm -f "$BASEBIN/CoreNext.dylib" \
+              "$BASEBIN/antumbra-systemhook.dylib" \
+              "$BASEBIN/antumbra-blacklist" \
+              "$BASEBIN/antumbra-lated" \
+              "$BASEBIN/antumbra_targets.default.txt"
+        ;;
+esac
+
+exit 0

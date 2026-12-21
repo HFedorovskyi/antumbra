@@ -1,0 +1,43 @@
+name: Ошибка в настройках
+description: Вылет, сброс прокрутки, ошибка поиска или лишнее меню в «Настройках».
+title: "[Settings] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Сообщение будет видно всем. Скрой названия приложений и личные данные.
+        Не прикладывай полные отчёты диагностики и необработанные скриншоты.
+  - type: input
+    id: environment
+    attributes:
+      label: Устройство и версии
+      placeholder: Модель iPhone, версия iOS, версия Antumbra
+    validations:
+      required: true
+  - type: dropdown
+    id: symptom
+    attributes:
+      label: Что произошло?
+      options:
+        - «Настройки» закрылись
+        - Список перескочил или перестал прокручиваться
+        - Изменился или сбросился поисковый запрос
+        - Открылся лишний экран или меню
+        - Другая ошибка интерфейса
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Как повторить ошибку?
+      description: С какого экрана ты начал? Была ли открыта клавиатура? Для возврата использовал кнопку «Назад» или свайп?
+      placeholder: Опиши по одному действию в каждой строке.
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: Ожидаемый и фактический результат
+      description: Что ты ожидал увидеть, что произошло и как часто это повторяется?
+    validations:
+      required: true

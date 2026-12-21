@@ -1,0 +1,70 @@
+#!/bin/sh
+set -e
+
+BASEBIN="/var/jb/basebin"
+if [ ! -d "$BASEBIN" ]; then
+    for cand in /private/preboot/*/dopamine-*/procursus/basebin; do
+        if [ -d "$cand" ]; then
+            BASEBIN="$cand"
+            break
+        fi
+    done
+fi
+
+if [ ! -f "$BASEBIN/systemhook.dylib" ] && [ ! -f "$BASEBIN/systemhook.dylib.orig" ]; then
+    echo "Antumbra: unsupported environment ($BASEBIN/systemhook.dylib not found)" >&2
+    exit 1
+fi
+
+JBROOT_DIR="${BASEBIN%/basebin}"
+STORE_DIR="$JBROOT_DIR/usr/libexec/antumbra"
+SYNC_SH="$STORE_DIR/antumbra-sync.sh"
+
+if [ -f "$SYNC_SH" ]; then
+    chmod 755 "$SYNC_SH" 2>/dev/null || true
+    chown 0:0 "$SYNC_SH" 2>/dev/null || true
+    sh "$SYNC_SH"
+fi
+
+# Reset stale crash-guard locks from prior builds so updated CoreNext retries apps cleanly.
+for g in /var/mobile/Containers/Data/Application/*/Library/Application\ Support/Antumbra/cn_guard.txt; do
+    [ -f "$g" ] || continue
+    if grep -Eq '^(blocked=1|tier=off|strikes=[1-9])' "$g" 2>/dev/null; then
+        rm -f "$g" 2>/dev/null || true
+    fi
+done
+
+LCTL=""
+if [ -x "$JBROOT_DIR/usr/bin/launchctl" ]; then
+    LCTL="$JBROOT_DIR/usr/bin/launchctl"
+elif command -v launchctl >/dev/null 2>&1; then
+    LCTL="launchctl"
+fi
+
+SYNC_PLIST="$JBROOT_DIR/Library/LaunchDaemons/com.antumbra.sync.plist"
+if [ -f "$SYNC_PLIST" ]; then
+    chown 0:0 "$SYNC_PLIST" 2>/dev/null || true
+    chmod 644 "$SYNC_PLIST" 2>/dev/null || true
+    if [ -n "$LCTL" ]; then
+        "$LCTL" bootout system/com.antumbra.sync >/dev/null 2>&1 || true
+        "$LCTL" unload "$SYNC_PLIST" >/dev/null 2>&1 || true
+        "$LCTL" bootstrap system "$SYNC_PLIST" >/dev/null 2>&1 || "$LCTL" load -w "$SYNC_PLIST" >/dev/null 2>&1 || true
+    fi
+fi
+
+LATED_PLIST="$JBROOT_DIR/Library/LaunchDaemons/com.antumbra.lated.plist"
+if [ -f "$LATED_PLIST" ]; then
+    chown 0:0 "$LATED_PLIST" 2>/dev/null || true
+    chmod 644 "$LATED_PLIST" 2>/dev/null || true
+    chown 0:0 "$STORE_DIR/antumbra-lated" "$BASEBIN/antumbra-lated" "$BASEBIN/CoreNext.dylib" "$BASEBIN/antumbra-blacklist" "$BASEBIN/systemhook.dylib" "$BASEBIN/antumbra-systemhook.dylib" 2>/dev/null || true
+    chmod 755 "$STORE_DIR/antumbra-lated" "$BASEBIN/antumbra-lated" "$BASEBIN/CoreNext.dylib" "$BASEBIN/antumbra-blacklist" "$BASEBIN/systemhook.dylib" "$BASEBIN/antumbra-systemhook.dylib" 2>/dev/null || true
+    if [ -n "$LCTL" ]; then
+        "$LCTL" bootout system/com.antumbra.lated >/dev/null 2>&1 || true
+        "$LCTL" unload "$LATED_PLIST" >/dev/null 2>&1 || true
+        sleep 1
+        "$LCTL" bootstrap system "$LATED_PLIST" >/dev/null 2>&1 || "$LCTL" load -w "$LATED_PLIST" >/dev/null 2>&1 || true
+        "$LCTL" kickstart -k system/com.antumbra.lated >/dev/null 2>&1 || true
+    fi
+fi
+
+exit 0

@@ -1,0 +1,22 @@
+#!/bin/sh
+set -e
+
+BASEBIN="/var/jb/basebin"
+if [ ! -d "$BASEBIN" ]; then
+    for cand in /private/preboot/*/dopamine-*/procursus/basebin; do
+        if [ -d "$cand" ]; then
+            BASEBIN="$cand"
+            break
+        fi
+    done
+fi
+JBROOT_DIR="${BASEBIN%/basebin}"
+
+case "$1" in
+    purge)
+        rm -f "$BASEBIN/corenext_targets.txt" "$BASEBIN/systemhook.dylib.orig"
+        rm -rf "$JBROOT_DIR/usr/libexec/antumbra"
+        ;;
+esac
+
+exit 0

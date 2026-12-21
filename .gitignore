@@ -1,0 +1,9 @@
+build/
+dist/
+*.o
+*.d
+*.deb
+*.dylib
+.DS_Store
+__pycache__/
+*.py[cod]
