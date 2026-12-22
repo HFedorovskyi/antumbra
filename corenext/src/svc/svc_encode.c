@@ -144,3 +144,80 @@ void core_svc_find_obf_probe_sites(const uint8_t *code_buf, size_t code_size,
     if (out_sb_cnt) *out_sb_cnt = sb_cnt;
     if (out_rl_cnt) *out_rl_cnt = rl_cnt;
 }
+
+size_t core_svc_find_trap_svc_sites(const uint8_t *code_buf, size_t code_size,
+                                    size_t *out_offs, size_t max_offs) {
+    if (!code_buf || code_size < 8U || !out_offs || max_offs == 0) return 0;
+    size_t nwords = code_size / 4U;
+
+    typedef struct {
+        size_t off;
+        uint32_t callers;
+    } disp_hit_t;
+    disp_hit_t disps[32];
+    size_t ndisp = 0;
+
+    for (size_t i = 0; i < nwords; i++) {
+        uint32_t w = read_u32_le(code_buf + i * 4U);
+        uint32_t op = w & 0xfc000000U;
+        if (op != 0x94000000U && op != 0x14000000U) continue;
+        int32_t imm26 = (int32_t)(w & 0x03ffffffU);
+        if (imm26 & 0x02000000) imm26 -= 0x04000000;
+        int64_t tgt_w = (int64_t)i + (int64_t)imm26;
+        if (tgt_w < 0 || (uint64_t)tgt_w + 2U > nwords) continue;
+
+        size_t tw = (size_t)tgt_w;
+        size_t limit = tw + 14U;
+        if (limit > nwords) limit = nwords;
+        for (size_t j = tw; j + 1U < limit; j++) {
+            uint32_t iw = read_u32_le(code_buf + j * 4U);
+            if ((iw == 0xd2800010U || iw == 0x52800010U) &&
+                read_u32_le(code_buf + (j + 1U) * 4U) == 0xd4001001U) {
+                size_t svc_off = (j + 1U) * 4U;
+                bool found = false;
+                for (size_t k = 0; k < ndisp; k++) {
+                    if (disps[k].off == svc_off) {
+                        disps[k].callers++;
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found && ndisp < 32U) {
+                    disps[ndisp].off = svc_off;
+                    disps[ndisp].callers = 1U;
+                    ndisp++;
+                }
+                break;
+            }
+            if (iw == 0xd65f03c0U || (iw & 0xffe0001fU) == 0xd4200000U) break;
+        }
+    }
+
+    for (size_t a = 0; a < ndisp; a++) {
+        for (size_t b = a + 1U; b < ndisp; b++) {
+            if (disps[b].callers > disps[a].callers) {
+                disp_hit_t tmp = disps[a];
+                disps[a] = disps[b];
+                disps[b] = tmp;
+            }
+        }
+    }
+
+    size_t out_n = 0;
+    for (size_t k = 0; k < ndisp && out_n < max_offs; k++) {
+        out_offs[out_n++] = disps[k].off;
+    }
+
+    for (size_t i = 0; i + 1U < nwords && out_n < max_offs; i++) {
+        if (read_u32_le(code_buf + i * 4U) == 0xd2800350U &&
+            read_u32_le(code_buf + (i + 1U) * 4U) == 0xd4001001U) {
+            size_t svc_off = (i + 1U) * 4U;
+            bool dup = false;
+            for (size_t k = 0; k < out_n; k++) {
+                if (out_offs[k] == svc_off) { dup = true; break; }
+            }
+            if (!dup) out_offs[out_n++] = svc_off;
+        }
+    }
+    return out_n;
+}

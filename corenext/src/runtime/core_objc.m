@@ -1027,8 +1027,10 @@ static BOOL hook_diag_la_can_eval(id self, SEL _cmd, NSInteger policy, NSError *
 static void hook_diag_post_notif(id self, SEL _cmd, NSNotificationName name, id obj, NSDictionary *info) {
     const char *ns = name ? [name UTF8String] : "";
     if (ns && (strstr(ns, "Passcode") || strstr(ns, "passcode") ||
-               strstr(ns, "Device") || strstr(ns, "Protect"))) {
+               strstr(ns, "Device") || strstr(ns, "Protect") ||
+               strstr(ns, "Memory"))) {
         log_ui_stack_line("DIAG_NOTIF", ns);
+        if (strstr(ns, "Memory")) core_next_flush_diag_now();
     }
     if (orig_diag_post_notif) orig_diag_post_notif(self, _cmd, name, obj, info);
 }

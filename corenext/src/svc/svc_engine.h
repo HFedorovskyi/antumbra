@@ -47,6 +47,16 @@ bool core_svc_encode_branch(uint64_t site_va, uint64_t target_va, uint32_t *out_
 bool core_svc_has_antitamper_trap(const uint8_t *code_buf, size_t code_size);
 
 /**
+ * Scan __TEXT,__text for indirect `SYS_syscall` dispatcher thunks
+ * (`mov x16, #0; svc #0x80` reached via `BL`/`B`) and inline `ptrace` traps
+ * (`mov x16, #0x1a; svc #0x80`) for non-modifying HW-BP interception.
+ */
+size_t core_svc_find_trap_svc_sites(const uint8_t *code_buf, size_t code_size,
+                                    size_t *out_offs, size_t max_offs);
+
+void core_svc_arm_trap_hw(const void *mh, const char *path);
+
+/**
  * Scan __TEXT,__text instructions of an encrypted/anti-tamper image for
  * MBA-obfuscated inline `svc #0x80` Sandbox and readlink probes that require
  * non-modifying hardware breakpoint interception.

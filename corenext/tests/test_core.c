@@ -1128,9 +1128,36 @@ static void test_tweak_injection_policy_and_guard_fallback(void) {
     core_guard_decision_t d4 = core_guard_evaluate_launch_v2(&parsed, CORE_RULE_AUTO, 0, ib_new.mode, ib_new.signature, 1010, 204);
     assert(d4.use_corenext && d4.allow_tweaks && parsed.tweaks_blocked == 0U && parsed.strikes == 0U);
 
+    /* App bundle names containing substrings must not be hidden */
+    assert(!core_path_is_hidden_image("/private/var/containers/Bundle/Application/00000000-0000-0000-0000-000000000001/ShadowedApp.app/ShadowedApp"));
+    assert(!core_path_is_hidden_image("/private/var/containers/Bundle/Application/00000000-0000-0000-0000-000000000001/ShadowedApp.app/Frameworks/CustomModule.framework/CustomModule"));
+    assert(core_path_is_hidden_image("/Library/Frameworks/Shadow.framework/Shadow"));
+    assert(core_path_is_hidden_image("/usr/lib/CoreNext.dylib"));
+
     /* Dynamic hidden image registration */
     core_path_clear_dynamic_hidden_images();
     assert(!core_path_is_hidden_image("/usr/local/lib/CustomModule.dylib"));
+
+    /* Indirect syscall dispatcher + inline ptrace trap scanner */
+    uint32_t trap_text[12] = {
+        0x94000003U, /* 0x00: bl 0x0c (dispatcher A) */
+        0x94000002U, /* 0x04: bl 0x0c (dispatcher A) */
+        0xd65f03c0U, /* 0x08: ret */
+        0xd2800010U, /* 0x0c: mov x16, #0 */
+        0xd4001001U, /* 0x10: svc #0x80 */
+        0xd65f03c0U, /* 0x14: ret */
+        0xd2800010U, /* 0x18: uncalled decoy mov x16, #0 */
+        0xd4001001U, /* 0x1c: uncalled decoy svc #0x80 */
+        0xd2800350U, /* 0x20: mov x16, #0x1a (ptrace) */
+        0xd4001001U, /* 0x24: svc #0x80 */
+        0xd65f03c0U, /* 0x28: ret */
+        0xd65f03c0U  /* 0x2c: ret */
+    };
+    size_t trap_offs[4] = {0};
+    size_t ntrap = core_svc_find_trap_svc_sites((const uint8_t *)trap_text, sizeof(trap_text), trap_offs, 4U);
+    assert(ntrap == 2U);
+    assert(trap_offs[0] == 0x10U);
+    assert(trap_offs[1] == 0x24U);
     core_path_register_hidden_image("/usr/local/lib/CustomModule.dylib");
     assert(core_path_is_hidden_image("/usr/local/lib/CustomModule.dylib"));
     core_path_clear_dynamic_hidden_images();

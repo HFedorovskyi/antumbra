@@ -4,6 +4,7 @@
 #include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <execinfo.h>
 #include <fcntl.h>
 #include <ifaddrs.h>
 #include <netinet/in.h>
@@ -230,6 +231,8 @@ static void (*orig_exit)(int);
 static void (*orig__exit)(int);
 static void (*orig_abort)(void);
 static void (*orig_abort_with_payload)(uint32_t, uint64_t, void *, uint32_t, const char *, uint64_t);
+static int (*orig_kill)(pid_t, int);
+static int (*orig_pthread_kill)(pthread_t, int);
 static int (*orig_ptrace)(int, pid_t, char *, int);
 static pid_t (*orig_getppid)(void);
 static int (*orig_csops)(pid_t, unsigned int, void *, size_t);
@@ -1568,6 +1571,28 @@ static void log_term_site(const char *tag, uintptr_t ra, int code) {
         snprintf(msg, sizeof(msg), "ra=0x%lx code=%d", (unsigned long)ra, code);
         log_event(tag, msg);
     }
+    void *bt[14];
+    int n = backtrace(bt, 14);
+    if (n > 1 && orig_dladdr) {
+        char bmsg[CORE_DIAG_LINE_MAX];
+        size_t pos = 0;
+        for (int i = 1; i < n && pos + 48 < sizeof(bmsg); i++) {
+            uintptr_t addr = core_strip_u64((uintptr_t)bt[i]);
+            Dl_info bdi;
+            memset(&bdi, 0, sizeof(bdi));
+            if (orig_dladdr((const void *)addr, &bdi) && bdi.dli_fname) {
+                const char *bn = strrchr(bdi.dli_fname, '/');
+                bn = bn ? bn + 1 : bdi.dli_fname;
+                pos += (size_t)snprintf(bmsg + pos, sizeof(bmsg) - pos, "%s%s+0x%lx",
+                                        (i > 1) ? " < " : "", bn,
+                                        (unsigned long)(addr - (uintptr_t)bdi.dli_fbase));
+            } else {
+                pos += (size_t)snprintf(bmsg + pos, sizeof(bmsg) - pos, "%s0x%lx",
+                                        (i > 1) ? " < " : "", (unsigned long)addr);
+            }
+        }
+        log_event("TERM_BT", bmsg);
+    }
     core_next_flush_diag_now();
 }
 
@@ -1593,6 +1618,20 @@ static void hook_abort_with_payload(uint32_t ns, uint64_t code, void *p, uint32_
                                     const char *reason, uint64_t flags) {
     log_term_site("C_ABORT_PL", (uintptr_t)__builtin_return_address(0), (int)code);
     if (orig_abort_with_payload) orig_abort_with_payload(ns, code, p, psize, reason, flags);
+}
+
+static int hook_kill(pid_t pid, int sig) {
+    if (sig != 0 && (pid == getpid() || pid <= 0)) {
+        log_term_site("C_KILL", (uintptr_t)__builtin_return_address(0), sig);
+    }
+    return orig_kill ? orig_kill(pid, sig) : -1;
+}
+
+static int hook_pthread_kill(pthread_t thread, int sig) {
+    if (sig != 0) {
+        log_term_site("C_PKILL", (uintptr_t)__builtin_return_address(0), sig);
+    }
+    return orig_pthread_kill ? orig_pthread_kill(thread, sig) : EINVAL;
 }
 
 static bool is_restricted_mach_service(const char *name) {
@@ -2414,6 +2453,8 @@ static const core_rebind_entry_t *get_rebind_table(size_t *out_cnt) {
         ADD_RB("__exit", hook__exit, orig__exit);
         ADD_RB("_abort", hook_abort, orig_abort);
         ADD_RB("_abort_with_payload", hook_abort_with_payload, orig_abort_with_payload);
+        ADD_RB("_kill", hook_kill, orig_kill);
+        ADD_RB("_pthread_kill", hook_pthread_kill, orig_pthread_kill);
 
         /* Batch 2: Anti-debug, Mach/Bootstrap/XPC, Sandbox, Libproc, Security, ObjC runtime */
         ADD_RB("_ptrace", hook_ptrace, orig_ptrace);
@@ -2623,6 +2664,8 @@ void core_hooks_init(const core_profile_t *profile,
     orig__exit = (void (*)(int))orig_dlsym(RTLD_DEFAULT, "_exit");
     orig_abort = (void (*)(void))orig_dlsym(RTLD_DEFAULT, "abort");
     orig_abort_with_payload = (void (*)(uint32_t, uint64_t, void *, uint32_t, const char *, uint64_t))orig_dlsym(RTLD_DEFAULT, "abort_with_payload");
+    orig_kill = (int (*)(pid_t, int))orig_dlsym(RTLD_DEFAULT, "kill");
+    orig_pthread_kill = (int (*)(pthread_t, int))orig_dlsym(RTLD_DEFAULT, "pthread_kill");
     orig_UIApplicationMain = (int (*)(int, char **, void *, void *))orig_dlsym(RTLD_DEFAULT, "UIApplicationMain");
     orig_ptrace = (int (*)(int, pid_t, char *, int))orig_dlsym(RTLD_DEFAULT, "ptrace");
     orig_getppid = getppid;

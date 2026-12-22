@@ -304,6 +304,9 @@ static void inspect_loaded_image(const struct mach_header *mh, intptr_t slide) {
         }
         if (has_trap) {
             log_ringf("svc_patch_skip_trap %s", path ? path : "?");
+            if (g_profile.hook_hw_bp) {
+                core_svc_arm_trap_hw(mh, path);
+            }
         } else {
             (void)core_svc_patch_image(mh, path);
         }

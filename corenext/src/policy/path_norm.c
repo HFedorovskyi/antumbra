@@ -353,17 +353,22 @@ void core_path_clear_dynamic_hidden_images(void) {
 bool core_path_is_hidden_image(const char *path) {
     if (!path) return false;
     if (core_path_is_restricted(path) ||
-        strstr(path, "CoreNext") != NULL ||
+        strstr(path, "CoreNext.dylib") != NULL ||
         strstr(path, "TweakInject") != NULL ||
         strstr(path, "TweakLoader") != NULL ||
         strstr(path, "ellekit") != NULL ||
         strstr(path, "libinjector") != NULL ||
         strstr(path, "systemhook") != NULL ||
-        strstr(path, "Substrate") != NULL ||
+        strstr(path, "CydiaSubstrate") != NULL ||
+        strstr(path, "MobileSubstrate") != NULL ||
+        strstr(path, "libsubstrate") != NULL ||
         strstr(path, "libsandy") != NULL ||
         strstr(path, "libroot") != NULL ||
-        strstr(path, "Shadow") != NULL ||
-        strstr(path, "Antumbra") != NULL) {
+        strstr(path, "Shadow.dylib") != NULL ||
+        strstr(path, "Shadow.framework") != NULL ||
+        strstr(path, "ShadowCore.dylib") != NULL ||
+        strstr(path, "Antumbra.dylib") != NULL ||
+        strstr(path, "AntumbraPrefs") != NULL) {
         return true;
     }
 
