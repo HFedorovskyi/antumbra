@@ -1,4 +1,4 @@
-VERSION := 5.1.21
+VERSION := 5.1.22
 
 .PHONY: all test corenext shim prefs blacklist lated deb clean
 

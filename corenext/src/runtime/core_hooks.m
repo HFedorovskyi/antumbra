@@ -276,6 +276,8 @@ static Class (*orig_objc_getClass)(const char *);
 static Class (*orig_objc_lookUpClass)(const char *);
 static Class (*orig_objc_getMetaClass)(const char *);
 static Class (*orig_NSClassFromString)(NSString *);
+static IMP (*orig_class_getMethodImplementation)(Class, SEL);
+static IMP (*orig_method_getImplementation)(Method);
 static void (*orig_os_log_impl)(void *, void *, uint8_t, const char *, uint8_t *, uint32_t);
 static bool (*orig_os_log_type_enabled)(void *, uint8_t);
 static char g_own_exec_path[1024];
@@ -2267,6 +2269,24 @@ static Class hook_NSClassFromString(NSString *name) {
     return (c && core_objc_is_hidden_class(c)) ? Nil : c;
 }
 
+static IMP hook_class_getMethodImplementation(Class cls, SEL name) {
+    IMP imp = orig_class_getMethodImplementation ? orig_class_getMethodImplementation(cls, name) : NULL;
+    if (imp && g_prof.dlsym_stealth && is_caller_external((uintptr_t)__builtin_return_address(0))) {
+        const void *orig = core_objc_lookup_orig_imp((const void *)imp);
+        if (orig) return (IMP)orig;
+    }
+    return imp;
+}
+
+static IMP hook_method_getImplementation(Method m) {
+    IMP imp = orig_method_getImplementation ? orig_method_getImplementation(m) : NULL;
+    if (imp && g_prof.dlsym_stealth && is_caller_external((uintptr_t)__builtin_return_address(0))) {
+        const void *orig = core_objc_lookup_orig_imp((const void *)imp);
+        if (orig) return (IMP)orig;
+    }
+    return imp;
+}
+
 static void hook_dyld_register_func_for_add_image(core_add_image_cb_t func) {
     if (!orig_dyld_register_func_for_add_image || !func) return;
     uint32_t idx = __atomic_fetch_add(&g_add_img_cb_count, 1, __ATOMIC_RELAXED);
@@ -2496,6 +2516,8 @@ static const core_rebind_entry_t *get_rebind_table(size_t *out_cnt) {
         ADD_RB("_objc_lookUpClass", hook_objc_lookUpClass, orig_objc_lookUpClass);
         ADD_RB("_objc_getMetaClass", hook_objc_getMetaClass, orig_objc_getMetaClass);
         ADD_RB("_NSClassFromString", hook_NSClassFromString, orig_NSClassFromString);
+        ADD_RB("_class_getMethodImplementation", hook_class_getMethodImplementation, orig_class_getMethodImplementation);
+        ADD_RB("_method_getImplementation", hook_method_getImplementation, orig_method_getImplementation);
         if (orig_os_log_impl && raw_access("/tmp/cn_trace_api", F_OK) == 0) {
             ADD_RB("__os_log_impl", hook_os_log_impl, orig_os_log_impl);
             ADD_RB("__os_log_error_impl", hook_os_log_impl, orig_os_log_impl);
@@ -2706,6 +2728,8 @@ void core_hooks_init(const core_profile_t *profile,
     orig_objc_lookUpClass = objc_lookUpClass;
     orig_objc_getMetaClass = objc_getMetaClass;
     orig_NSClassFromString = NSClassFromString;
+    orig_class_getMethodImplementation = class_getMethodImplementation;
+    orig_method_getImplementation = method_getImplementation;
     orig_os_log_impl = (void (*)(void *, void *, uint8_t, const char *, uint8_t *, uint32_t))orig_dlsym(RTLD_DEFAULT, "_os_log_impl");
     orig_os_log_type_enabled = (bool (*)(void *, uint8_t))orig_dlsym(RTLD_DEFAULT, "os_log_type_enabled");
     orig_swift_allocError = (core_swift_err_pair_t (*)(void *, void *, void *, bool))orig_dlsym(RTLD_DEFAULT, "swift_allocError");
@@ -2811,6 +2835,12 @@ void core_hooks_init(const core_profile_t *profile,
         register_stealth_sym("objc_lookUpClass", (void *)orig_objc_lookUpClass, (void *)hook_objc_lookUpClass);
         register_stealth_sym("objc_getMetaClass", (void *)orig_objc_getMetaClass, (void *)hook_objc_getMetaClass);
         register_stealth_sym("NSClassFromString", (void *)orig_NSClassFromString, (void *)hook_NSClassFromString);
+        register_stealth_sym("class_getMethodImplementation",
+                           (void *)orig_class_getMethodImplementation,
+                           (void *)hook_class_getMethodImplementation);
+        register_stealth_sym("method_getImplementation",
+                           (void *)orig_method_getImplementation,
+                           (void *)hook_method_getImplementation);
 #if defined(__arm64__) || defined(__aarch64__)
         register_stealth_sym("thread_get_state", (void *)thread_get_state, (void *)hook_thread_get_state);
         register_stealth_sym("task_get_state", (void *)task_get_state, (void *)hook_task_get_state);

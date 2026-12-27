@@ -718,8 +718,8 @@ int core_svc_dispatch(core_svc_frame_t *f) {
         return 0;
     }
 
-    if (sysno == 37 || sysno == 328 || sysno == 520 ||
-        (sysno == 0 && (f->x[0] == 1 || f->x[0] == 37 || f->x[0] == 328 || f->x[0] == 520))) {
+    if (sysno == 1 || sysno == 37 || sysno == 328 || sysno == 520 || sysno == 521 ||
+        (sysno == 0 && (f->x[0] == 1 || f->x[0] == 37 || f->x[0] == 328 || f->x[0] == 520 || f->x[0] == 521))) {
         svc_logf("SVC_TERM sysno=%d x0=%lld x1=%lld site=%#llx",
                  sysno, (long long)f->x[0], (long long)f->x[1], (unsigned long long)f->site);
         core_next_flush_diag_now();

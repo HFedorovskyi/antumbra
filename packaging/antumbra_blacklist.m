@@ -49,6 +49,7 @@ static bool bundle_id_in_default_sync_set(NSString *bid) {
         0x1e05dee22b1ce145ULL,
         0xa91c4a67bad733c0ULL,
         0x0690c831ae9da93eULL,
+        0x5b2861adcffc1969ULL,
     };
     uint64_t h = fnv1a64_utf8([bid UTF8String]);
     for (size_t i = 0; i < sizeof(kDefaultBundleHashes) / sizeof(kDefaultBundleHashes[0]); i++) {

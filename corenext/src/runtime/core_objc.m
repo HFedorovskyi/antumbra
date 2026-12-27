@@ -1055,7 +1055,7 @@ static id hook_diag_nserror_init(id self, SEL _cmd, NSErrorDomain dom, NSInteger
     return res;
 }
 
-static void try_install_diag_cause(void) {
+static void try_install_diag_cause(const char *loaded_path) {
     if (access("/tmp/cn_diag_cause", F_OK) != 0) return;
     if (!atomic_load_explicit(&g_diag_la_installed, memory_order_acquire)) {
         Class la = objc_getClass("LAContext");
@@ -1069,6 +1069,7 @@ static void try_install_diag_cause(void) {
         }
     }
     if (atomic_load_explicit(&g_diag_cause_installed, memory_order_acquire)) return;
+    if (loaded_path && strstr(loaded_path, ".app/") == NULL) return;
     unsigned int ncls = 0;
     Class *cls_list = objc_copyClassList(&ncls);
     if (!cls_list) return;
@@ -1152,7 +1153,7 @@ void core_objc_install_ui_diag(void) {
         objc_logf("DIAG_UI_5S", [texts length] > 0 ? [texts UTF8String] : "(empty)");
         core_next_flush_diag_now();
     });
-    try_install_diag_cause();
+    try_install_diag_cause(NULL);
 }
 
 void core_objc_try_late_hooks(const char *loaded_path) {
@@ -1215,7 +1216,7 @@ void core_objc_try_late_hooks(const char *loaded_path) {
             }
         }
     }
-    try_install_diag_cause();
+    try_install_diag_cause(loaded_path);
     bool url_done = atomic_load_explicit(&g_uikit_url_installed, memory_order_relaxed);
     bool lsw_done = atomic_load_explicit(&g_lsw_installed, memory_order_relaxed);
     bool guard_done = atomic_load_explicit(&g_delegate_guard_installed, memory_order_relaxed);

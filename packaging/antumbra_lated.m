@@ -393,17 +393,120 @@ static bool precheck_main_exec_rules(task_t task, const char *jbroot, mach_vm_ad
     return (ev.mode != CORE_RULE_NONE && ev.mode != CORE_RULE_OFF);
 }
 
-static bool wait_libsystem_initialized(task_t task, mach_vm_address_t info_addr) {
+static bool read_macho_text_range(task_t task, uint64_t base, uint64_t *out_start, uint64_t *out_end) {
+    if (!base) return false;
+    struct mach_header_64 mh;
+    mach_vm_size_t msz = sizeof(mh);
+    if (mach_vm_read_overwrite(task, (mach_vm_address_t)base, sizeof(mh),
+                               (mach_vm_address_t)&mh, &msz) != KERN_SUCCESS ||
+        msz != sizeof(mh) || mh.magic != MH_MAGIC_64 ||
+        mh.ncmds == 0 || mh.ncmds > 128 || mh.sizeofcmds == 0) {
+        return false;
+    }
+    uint32_t read_sz = mh.sizeofcmds <= 8192U ? mh.sizeofcmds : 8192U;
+    uint8_t cmd_buf[8192];
+    mach_vm_size_t csz = read_sz;
+    if (mach_vm_read_overwrite(task, (mach_vm_address_t)(base + sizeof(mh)),
+                               read_sz, (mach_vm_address_t)cmd_buf, &csz) != KERN_SUCCESS) {
+        return false;
+    }
+    uint32_t off = 0;
+    for (uint32_t c = 0; c < mh.ncmds && off + sizeof(struct load_command) <= csz; c++) {
+        const struct load_command *lc = (const struct load_command *)(cmd_buf + off);
+        if (lc->cmdsize < sizeof(struct load_command) || off + lc->cmdsize > csz) break;
+        if (lc->cmd == LC_SEGMENT_64 && lc->cmdsize >= sizeof(struct segment_command_64)) {
+            const struct segment_command_64 *sc = (const struct segment_command_64 *)lc;
+            if (strncmp(sc->segname, "__TEXT", 16) == 0 && sc->vmsize > 0) {
+                *out_start = base;
+                *out_end = base + sc->vmsize;
+                return true;
+            }
+        }
+        off += lc->cmdsize;
+    }
+    return false;
+}
+
+static int count_thread_dyld_frames(task_t task, thread_act_t th, uint64_t dyld_start, uint64_t dyld_end,
+                                    bool *out_pc_in_dyld) {
+    if (out_pc_in_dyld) *out_pc_in_dyld = false;
+    arm_thread_state64_t ts;
+    mach_msg_type_number_t cnt = ARM_THREAD_STATE64_COUNT;
+    if (thread_get_state(th, ARM_THREAD_STATE64, (thread_state_t)&ts, &cnt) != KERN_SUCCESS) {
+        return -1;
+    }
+    int hits = 0;
+    uint64_t pc = read_thread_pc_stripped(&ts);
+    if (pc >= dyld_start && pc < dyld_end) {
+        hits++;
+        if (out_pc_in_dyld) *out_pc_in_dyld = true;
+    }
+    uint64_t fp = (uint64_t)ts.__fp;
+    for (int d = 0; d < 48 && fp >= 0x10000ULL && (fp & 7ULL) == 0; d++) {
+        uint64_t pair[2] = {0, 0};
+        mach_vm_size_t rsz = sizeof(pair);
+        if (mach_vm_read_overwrite(task, (mach_vm_address_t)fp, sizeof(pair),
+                                   (mach_vm_address_t)pair, &rsz) != KERN_SUCCESS ||
+            rsz != sizeof(pair)) {
+            break;
+        }
+        uint64_t lr = (uint64_t)core_strip_u64(pair[1]);
+        if (!lr) break;
+        if (lr >= dyld_start && lr < dyld_end) hits++;
+        uint64_t next_fp = pair[0];
+        if (next_fp <= fp || (next_fp - fp) > 0x1000000ULL) break;
+        fp = next_fp;
+    }
+    return hits;
+}
+
+static bool wait_libsystem_initialized(task_t task, mach_vm_address_t info_addr,
+                                       uint64_t *out_dyld_start, uint64_t *out_dyld_end) {
+    if (out_dyld_start) *out_dyld_start = 0;
+    if (out_dyld_end) *out_dyld_end = 0;
     for (int i = 0; i < 8000; i++) {
         struct dyld_all_image_infos infos;
         mach_vm_size_t sz = sizeof(infos);
         if (mach_vm_read_overwrite(task, info_addr, sizeof(infos),
                                    (mach_vm_address_t)&infos, &sz) == KERN_SUCCESS) {
             if (infos.libSystemInitialized && infos.infoArrayCount > 0) {
+                if (out_dyld_start && out_dyld_end && infos.dyldImageLoadAddress) {
+                    (void)read_macho_text_range(task, (uint64_t)(uintptr_t)infos.dyldImageLoadAddress,
+                                                out_dyld_start, out_dyld_end);
+                }
                 return true;
             }
         }
         usleep(500);
+    }
+    return false;
+}
+
+/*
+ * Wait until initial dyld static/ObjC initializers unwind on the target threads
+ * (< 4 dyld frames and no active dyld init frame) before calling dlopen()
+ * from our remote thread, preventing lock-order deadlocks between dyld and objc.
+ */
+static bool wait_dyld_init_quiescent(task_t task, uint64_t dyld_start, uint64_t dyld_end) {
+    if (!dyld_start || dyld_end <= dyld_start) return true;
+    for (int i = 0; i < 4000; i++) {
+        thread_act_array_t th_list = NULL;
+        mach_msg_type_number_t th_cnt = 0;
+        if (task_threads(task, &th_list, &th_cnt) != KERN_SUCCESS || !th_list) {
+            return false;
+        }
+        bool busy = false;
+        for (mach_msg_type_number_t t = 0; t < th_cnt; t++) {
+            bool pc_in_dyld = false;
+            int dyld_frames = count_thread_dyld_frames(task, th_list[t], dyld_start, dyld_end, &pc_in_dyld);
+            if (dyld_frames < 0 || dyld_frames >= 4 || (pc_in_dyld && dyld_frames >= 3)) {
+                busy = true;
+            }
+            mach_port_deallocate(mach_task_self(), th_list[t]);
+        }
+        vm_deallocate(mach_task_self(), (vm_address_t)th_list, (vm_size_t)th_cnt * sizeof(thread_act_t));
+        if (!busy) return true;
+        usleep(200);
     }
     return false;
 }
@@ -481,13 +584,17 @@ static void inject_corenext_into_pid(pid_t pid) {
 
     lated_dlog("pid=%d prepared age=%ldms", pid, elapsed_ms(&start_tv));
 
-    /* Now wait exclusively for libSystemInitialized=1, then inject immediately. */
-    if (!wait_libsystem_initialized(task, info_addr)) {
+    /* Wait for libSystemInitialized=1 and initial dyld initializers to unwind before dlopen(). */
+    uint64_t dyld_start = 0, dyld_end = 0;
+    if (!wait_libsystem_initialized(task, info_addr, &dyld_start, &dyld_end)) {
         mach_vm_deallocate(task, rmem, 0x40000);
         mach_port_deallocate(mach_task_self(), task);
         return;
     }
     long ready_age = elapsed_ms(&start_tv);
+    bool q_ok = wait_dyld_init_quiescent(task, dyld_start, dyld_end);
+    lated_dlog("pid=%d ready=%ldms safe=%ldms q=%d",
+               pid, ready_age, elapsed_ms(&start_tv), q_ok ? 1 : 0);
 
     arm_thread_state64_t bst;
     memset(&bst, 0, sizeof(bst));

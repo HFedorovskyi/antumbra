@@ -194,10 +194,16 @@ static void inspect_loaded_image(const struct mach_header *mh, intptr_t slide) {
     if (core_next_is_tweak_loading() || (path && core_path_is_hidden_image(path))) {
         return;
     }
-    core_dyld_sync_all_image_infos();
-    core_objc_try_late_hooks(path);
+    bool enumerating = atomic_load_explicit(&g_ctor_enumerating, memory_order_relaxed);
+    if (!enumerating) {
+        core_dyld_sync_all_image_infos();
+        core_objc_try_late_hooks(path);
+    }
     if (!is_app_or_main_image(path, mh)) {
         return;
+    }
+    if (enumerating) {
+        core_objc_try_late_hooks(path);
     }
 
     uint64_t text_addr = 0, text_size = 0;
