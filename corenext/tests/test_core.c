@@ -314,6 +314,35 @@ static void test_macho_rebind_and_integrity_uuid(void) {
     memcpy(&got_after, image + 4096, sizeof(got_after));
     assert(got_after == rep_val);
 
+    /* Bind stream with positive/negative SLEB128 addends and reset to 0 */
+    bi = 0;
+    bs[bi++] = 0x40;
+    memcpy(bs + bi, "_access\0", 8);
+    bi += 8;
+    bs[bi++] = 0x71; /* seg 1 */
+    bs[bi++] = 0x00; /* offset 0 */
+    /* addend = +0x983d5500 -> SLEB128: 80 aa f5 c1 09 */
+    bs[bi++] = 0x60;
+    bs[bi++] = 0x80; bs[bi++] = 0xaa; bs[bi++] = 0xf5; bs[bi++] = 0xc1; bs[bi++] = 0x09;
+    bs[bi++] = 0x90; /* DO_BIND at offset 0 */
+    /* addend = -0x1000 -> SLEB128: 80 60 */
+    bs[bi++] = 0x60;
+    bs[bi++] = 0x80; bs[bi++] = 0x60;
+    bs[bi++] = 0x90; /* DO_BIND at offset 8 */
+    /* addend = 0 -> SLEB128: 00 */
+    bs[bi++] = 0x60;
+    bs[bi++] = 0x00;
+    bs[bi++] = 0x90; /* DO_BIND at offset 16 */
+    bs[bi++] = 0x00; /* DONE */
+    di->bind_size = (uint32_t)bi;
+    memset(image + 4096, 0, 24);
+    assert(core_rebind_image(image, synth_lookup, synth_store, &rep_val) == 3);
+    uintptr_t got_add[3] = {0};
+    memcpy(got_add, image + 4096, sizeof(got_add));
+    assert(got_add[0] == rep_val + 0x983d5500ULL);
+    assert(got_add[1] == rep_val - 0x1000ULL);
+    assert(got_add[2] == rep_val);
+
     assert(core_integrity_should_skip_svc(image, NULL));
     assert(!core_integrity_should_skip_svc(image, "/App/Frameworks/Other.framework/Other"));
 

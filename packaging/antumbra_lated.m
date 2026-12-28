@@ -8,6 +8,8 @@
 #include <mach-o/loader.h>
 #include <mach/mach.h>
 #include <pthread.h>
+#include <spawn.h>
+#include <stdatomic.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -16,7 +18,10 @@
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <sys/time.h>
+#include <sys/wait.h>
 #include <unistd.h>
+
+extern char **environ;
 
 #include "../../corenext/include/core_pac.h"
 #include "../../corenext/src/policy/crash_guard.h"
@@ -707,11 +712,76 @@ static void configure_jetsam_policy(void) {
                cur.memlimit_inactive, cur.memlimit_inactive_attr);
 }
 
+static void run_blacklist_sync(void) {
+    char jbroot[PATH_MAX];
+    resolve_jbroot(jbroot, sizeof(jbroot));
+
+    char bin[PATH_MAX];
+    snprintf(bin, sizeof(bin), "%s/basebin/antumbra-blacklist", jbroot);
+    if (access(bin, X_OK) != 0) {
+        snprintf(bin, sizeof(bin), "%s/usr/libexec/antumbra/antumbra-blacklist", jbroot);
+        if (access(bin, X_OK) != 0) return;
+    }
+
+    char *argv[] = { bin, NULL };
+    pid_t child = -1;
+    int rc = posix_spawn(&child, bin, NULL, NULL, argv, environ);
+    if (rc == 0 && child > 0) {
+        int st = 0;
+        (void)waitpid(child, &st, 0);
+        lated_dlog("bl_sync rc=%d status=%d", rc, st);
+    } else {
+        lated_dlog("bl_sync spawn_err=%d", rc);
+    }
+}
+
+static void start_bundle_sync_watcher(void) {
+    static int s_apps_fd = -1;
+    static dispatch_source_t s_vnode_src = nil;
+    static dispatch_queue_t s_sync_q = nil;
+    static atomic_bool s_sync_pending = false;
+
+    s_sync_q = dispatch_queue_create("me.fedorovskyi.antumbra.blsync", DISPATCH_QUEUE_SERIAL);
+    dispatch_async(s_sync_q, ^{
+        run_blacklist_sync();
+    });
+
+    s_apps_fd = open("/private/var/containers/Bundle/Application", O_EVTONLY);
+    if (s_apps_fd < 0) return;
+
+    s_vnode_src = dispatch_source_create(DISPATCH_SOURCE_TYPE_VNODE, (uintptr_t)s_apps_fd,
+                                         DISPATCH_VNODE_WRITE, s_sync_q);
+    if (!s_vnode_src) {
+        close(s_apps_fd);
+        s_apps_fd = -1;
+        return;
+    }
+    dispatch_source_set_event_handler(s_vnode_src, ^{
+        bool expected = false;
+        if (!atomic_compare_exchange_strong(&s_sync_pending, &expected, true)) {
+            return;
+        }
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1 * NSEC_PER_SEC)), s_sync_q, ^{
+            atomic_store(&s_sync_pending, false);
+            run_blacklist_sync();
+        });
+    });
+    dispatch_source_set_cancel_handler(s_vnode_src, ^{
+        if (s_apps_fd >= 0) {
+            close(s_apps_fd);
+            s_apps_fd = -1;
+        }
+    });
+    dispatch_resume(s_vnode_src);
+}
+
 int main(void) {
     @autoreleasepool {
         configure_jetsam_policy();
         g_rop_loop = find_bdot_security();
         if (!g_rop_loop) return 1;
+
+        start_bundle_sync_watcher();
 
         dlopen("/System/Library/PrivateFrameworks/BackBoardServices.framework/BackBoardServices", RTLD_NOW);
         Class cls = NSClassFromString(NSSTR("BKSApplicationStateMonitor"));

@@ -214,29 +214,67 @@ static inline const uint8_t *core_rebind_file_ptr(const core_rebind_image_t *img
     return NULL;
 }
 
-static inline bool core_rebind_slot_in_data(const core_rebind_image_t *img, uintptr_t slot) {
+static inline bool core_rebind_slot_in_data_ex(const core_rebind_image_t *img, uintptr_t slot,
+                                               bool *out_is_auth) {
     for (uint32_t i = 0; i < img->nseg; i++) {
         const core_segment64_t *s = img->seg[i];
         uintptr_t start = (uintptr_t)((intptr_t)s->vmaddr + (intptr_t)img->slide);
         if (slot < start || s->vmsize < sizeof(void *) || slot - start > s->vmsize - sizeof(void *)) {
             continue;
         }
-        if (strncmp(s->segname, "__DATA", 6) == 0 || strncmp(s->segname, "__AUTH", 6) == 0) {
+        bool is_auth = (strncmp(s->segname, "__AUTH", 6) == 0);
+        if (is_auth || strncmp(s->segname, "__DATA", 6) == 0) {
+            if (!is_auth && out_is_auth) {
+                const core_section64_t *secs = (const core_section64_t *)(s + 1);
+                for (uint32_t j = 0; j < s->nsects; j++) {
+                    const core_section64_t *sec = &secs[j];
+                    uintptr_t sstart = (uintptr_t)((intptr_t)sec->addr + (intptr_t)img->slide);
+                    if (slot >= sstart && sec->size >= sizeof(void *) &&
+                        slot - sstart <= sec->size - sizeof(void *) &&
+                        strncmp(sec->sectname, "__auth", 6) == 0) {
+                        is_auth = true;
+                        break;
+                    }
+                }
+            }
+            if (out_is_auth) *out_is_auth = is_auth;
             return true;
         }
     }
     return false;
 }
 
+static inline bool core_rebind_slot_in_data(const core_rebind_image_t *img, uintptr_t slot) {
+    return core_rebind_slot_in_data_ex(img, slot, NULL);
+}
+
+static inline uint32_t core_rebind_try_bind_addend(const core_rebind_image_t *img, uint64_t vmaddr,
+                                                   const char *sym, int64_t addend,
+                                                   core_rebind_lookup_fn lookup,
+                                                   core_rebind_store_fn store, void *ctx) {
+    if (!sym || !sym[0]) return 0;
+    uintptr_t slot = (uintptr_t)((intptr_t)vmaddr + (intptr_t)img->slide);
+    bool is_auth = false;
+    if (!core_rebind_slot_in_data_ex(img, slot, &is_auth)) return 0;
+    if (is_auth && addend != 0) return 0;
+    void *rep = lookup(sym, ctx);
+    if (!rep) return 0;
+    void *val = rep;
+    if (addend != 0) {
+#ifdef CORE_HAS_PTRAUTH
+        uintptr_t base_rep = core_strip_u64((uint64_t)(uintptr_t)rep);
+#else
+        uintptr_t base_rep = (uintptr_t)rep;
+#endif
+        val = (void *)(base_rep + (uint64_t)addend);
+    }
+    return store(slot, val, ctx) ? 1u : 0u;
+}
+
 static inline uint32_t core_rebind_try_bind(const core_rebind_image_t *img, uint64_t vmaddr,
                                             const char *sym, core_rebind_lookup_fn lookup,
                                             core_rebind_store_fn store, void *ctx) {
-    if (!sym || !sym[0]) return 0;
-    uintptr_t slot = (uintptr_t)((intptr_t)vmaddr + (intptr_t)img->slide);
-    if (!core_rebind_slot_in_data(img, slot)) return 0;
-    void *rep = lookup(sym, ctx);
-    if (!rep) return 0;
-    return store(slot, rep, ctx) ? 1u : 0u;
+    return core_rebind_try_bind_addend(img, vmaddr, sym, 0, lookup, store, ctx);
 }
 
 static inline uint32_t core_rebind_walk_dyld_info(const core_rebind_image_t *img,
@@ -251,6 +289,7 @@ static inline uint32_t core_rebind_walk_dyld_info(const core_rebind_image_t *img
     uint32_t applied = 0;
     uint64_t addr = 0;
     const char *sym = NULL;
+    int64_t addend = 0;
 
     while (p < end) {
         uint8_t byte = *p++;
@@ -259,7 +298,10 @@ static inline uint32_t core_rebind_walk_dyld_info(const core_rebind_image_t *img
         uint64_t val = 0;
         switch (op) {
         case 0x00u:
-            if (lazy) continue;
+            if (lazy) {
+                addend = 0;
+                continue;
+            }
             return applied;
         case 0x10u:
         case 0x30u:
@@ -276,11 +318,9 @@ static inline uint32_t core_rebind_walk_dyld_info(const core_rebind_image_t *img
             p++;
             break;
         }
-        case 0x60u: {
-            int64_t addend = 0;
+        case 0x60u:
             if (!core_sleb128(&p, end, &addend)) return applied;
             break;
-        }
         case 0x70u:
             if (!core_uleb128(&p, end, &val) || imm >= img->nseg) return applied;
             addr = img->seg[imm]->vmaddr + val;
@@ -290,23 +330,23 @@ static inline uint32_t core_rebind_walk_dyld_info(const core_rebind_image_t *img
             addr += val;
             break;
         case 0x90u:
-            applied += core_rebind_try_bind(img, addr, sym, lookup, store, ctx);
+            applied += core_rebind_try_bind_addend(img, addr, sym, addend, lookup, store, ctx);
             addr += sizeof(void *);
             break;
         case 0xA0u:
             if (!core_uleb128(&p, end, &val)) return applied;
-            applied += core_rebind_try_bind(img, addr, sym, lookup, store, ctx);
+            applied += core_rebind_try_bind_addend(img, addr, sym, addend, lookup, store, ctx);
             addr += sizeof(void *) + val;
             break;
         case 0xB0u:
-            applied += core_rebind_try_bind(img, addr, sym, lookup, store, ctx);
+            applied += core_rebind_try_bind_addend(img, addr, sym, addend, lookup, store, ctx);
             addr += sizeof(void *) + (uint64_t)imm * sizeof(void *);
             break;
         case 0xC0u: {
             uint64_t cnt = 0, skip = 0;
             if (!core_uleb128(&p, end, &cnt) || !core_uleb128(&p, end, &skip)) return applied;
             for (uint64_t i = 0; i < cnt && p <= end; i++) {
-                applied += core_rebind_try_bind(img, addr, sym, lookup, store, ctx);
+                applied += core_rebind_try_bind_addend(img, addr, sym, addend, lookup, store, ctx);
                 addr += sizeof(void *) + skip;
             }
             break;

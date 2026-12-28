@@ -107,7 +107,18 @@ static NSArray<NSString *> *path_variants_for_executable(NSString *exePath) {
     return out;
 }
 
+static NSString *suffix_for_executable_path(NSString *exe) {
+    if (!exe || exe.length == 0) return nil;
+    NSString *appComponent = [[exe stringByDeletingLastPathComponent] lastPathComponent];
+    NSString *exeName = [exe lastPathComponent];
+    if (![appComponent hasSuffix:NSSTR(".app")] || exeName.length == 0) return nil;
+    return [[[NSSTR("/") stringByAppendingString:appComponent]
+        stringByAppendingString:NSSTR("/")]
+        stringByAppendingString:exeName];
+}
+
 static void collect_default_sync_executables(NSSet<NSString *> *removeSet,
+                                             NSSet<NSString *> *staleSuffixes,
                                              NSMutableSet<NSString *> *managedSuffixes,
                                              NSMutableArray<NSString *> *desiredPaths) {
     NSFileManager *fm = [NSFileManager defaultManager];
@@ -131,7 +142,7 @@ static void collect_default_sync_executables(NSSet<NSString *> *removeSet,
             id bidObj = [info objectForKey:NSSTR("CFBundleIdentifier")];
             if (![bidObj isKindOfClass:[NSString class]]) continue;
             NSString *bid = (NSString *)bidObj;
-            if ((removeSet && [removeSet containsObject:bid]) || !bundle_id_in_default_sync_set(bid)) {
+            if (removeSet && [removeSet containsObject:bid]) {
                 continue;
             }
             id exeObj = [info objectForKey:NSSTR("CFBundleExecutable")];
@@ -140,11 +151,13 @@ static void collect_default_sync_executables(NSSet<NSString *> *removeSet,
             }
             NSString *exe = [appDir stringByAppendingPathComponent:(NSString *)exeObj];
             if (![fm fileExistsAtPath:exe]) continue;
-            NSString *appComponent = [[exe stringByDeletingLastPathComponent] lastPathComponent];
-            NSString *exeName = [exe lastPathComponent];
-            NSString *suf = [[[NSSTR("/") stringByAppendingString:appComponent]
-                stringByAppendingString:NSSTR("/")]
-                stringByAppendingString:exeName];
+            NSString *suf = suffix_for_executable_path(exe);
+            if (!suf) continue;
+            BOOL isDefault = bundle_id_in_default_sync_set(bid);
+            BOOL isStaleRefresh = (staleSuffixes && [staleSuffixes containsObject:suf]);
+            if (!isDefault && !isStaleRefresh) {
+                continue;
+            }
             [managedSuffixes addObject:suf];
             for (NSString *v in path_variants_for_executable(exe)) {
                 if (![desiredPaths containsObject:v]) {
@@ -233,10 +246,18 @@ int main(int argc, const char *argv[]) {
 
         /* Resolve sync-bundle targets and add missing variants, pruning dead old-UUID copies of same app. */
         NSMutableSet<NSString *> *managedSuffixes = [NSMutableSet set];
+        NSMutableSet<NSString *> *staleSuffixes = [NSMutableSet set];
+        for (id item in blacklist) {
+            if (![item isKindOfClass:[NSString class]]) continue;
+            NSString *s = (NSString *)item;
+            if ([fm fileExistsAtPath:s]) continue;
+            NSString *suf = suffix_for_executable_path(s);
+            if (suf) [staleSuffixes addObject:suf];
+        }
         NSMutableArray<NSString *> *desiredPaths = [NSMutableArray array];
 
         NSSet<NSString *> *removeSet = [NSSet setWithArray:removeBundles];
-        collect_default_sync_executables(removeSet, managedSuffixes, desiredPaths);
+        collect_default_sync_executables(removeSet, staleSuffixes, managedSuffixes, desiredPaths);
 
         for (NSString *bid in syncBundles) {
             if ([removeBundles containsObject:bid]) continue;
