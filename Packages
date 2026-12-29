@@ -119,3 +119,23 @@ Author: HRYHORII FEDOROVSKYI, opa334 (Dopamine systemhook base)
 Icon: https://hfedorovskyi.github.io/antumbra/CydiaIcon.png
 Name: Antumbra
 
+Package: me.fedorovskyi.antumbra
+Version: 5.1.24
+Architecture: iphoneos-arm64
+Maintainer: HRYHORII FEDOROVSKYI <h.fedorovskyi@outlook.com>
+Pre-Depends: dpkg
+Depends: firmware (>= 15.0)
+Recommends: preferenceloader
+Conflicts: me.jjolano.shadow, me.jjolano.shadow.beta, me.jjolano.shadow.legacy, me.fedorovskyi.shadow, me.fedorovskyi.shadow.legacy
+Replaces: me.jjolano.shadow, me.jjolano.shadow.beta, me.jjolano.shadow.legacy, me.fedorovskyi.shadow, me.fedorovskyi.shadow.legacy
+Filename: debs/me.fedorovskyi.antumbra_5.1.24_iphoneos-arm64.deb
+Size: 267656
+MD5sum: 11ad25c3598bd9f54bf1e1a5f34607ad
+SHA1: 0882d777ff34190b3acf5eb84441823e160ed757
+SHA256: 1c908ca9cdcc6e7bd24655f35b68eb66c170cf26ca3baa78d11bb690a3c1bc0c
+Section: System
+Description: Universal stealth jailbreak-detection bypass powered by CoreNext and Dopamine systemhook Stealth-Shim (iOS 15-18 rootless).
+Author: HRYHORII FEDOROVSKYI, opa334 (Dopamine systemhook base)
+Icon: https://hfedorovskyi.github.io/antumbra/CydiaIcon.png
+Name: Antumbra
+
