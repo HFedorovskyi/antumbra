@@ -56,6 +56,10 @@ static void test_path_norm_and_mounts(void) {
     assert(core_path_is_restricted("///var//mobile/../jb/./usr/bin/"));
 
     assert(core_path_is_restricted("/private/var/containers/Bundle/Application/Shadow.framework/Shadow"));
+    assert(core_path_is_restricted("/var/mobile/Library/Preferences/me.jjolano.shadow.plist"));
+    assert(core_path_is_restricted("/private/var/mobile/Library/Preferences/com.opa334.Dopamine-roothide.plist"));
+    assert(core_path_is_restricted("/var/mobile/Library/Preferences/ABPattern"));
+    assert(!core_path_is_restricted("/var/mobile/Library/Preferences/com.apple.UIKit.plist"));
     assert(!core_path_is_restricted("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"));
     assert(!core_path_is_restricted("/private/var/mobile/Containers/Data/Application/1234/Library/Caches/test"));
 
@@ -690,6 +694,8 @@ static void test_sockaddr_and_proc_info_scrub(void) {
     assert(core_svc_has_antitamper_trap((const uint8_t *)trap1, sizeof(trap1)));
     uint32_t trap2[2] = { 0xd2800350U, 0xd4001001U };
     assert(core_svc_has_antitamper_trap((const uint8_t *)trap2, sizeof(trap2)));
+    uint32_t trap3[4] = { 0xf9401be7U, 0xd2800010U, 0xaa0003e0U, 0xd4001001U };
+    assert(core_svc_has_antitamper_trap((const uint8_t *)trap3, sizeof(trap3)));
     uint32_t clean_code[3] = { 0xd2800420U, 0xd4001001U, 0xd65f03c0U };
     assert(!core_svc_has_antitamper_trap((const uint8_t *)clean_code, sizeof(clean_code)));
 
@@ -1187,6 +1193,26 @@ static void test_tweak_injection_policy_and_guard_fallback(void) {
     assert(ntrap == 2U);
     assert(trap_offs[0] == 0x10U);
     assert(trap_offs[1] == 0x24U);
+
+    uint32_t indirect_pad_text[12] = {
+        0x94000002U, /* 0x00: bl #0x08 */
+        0xd65f03c0U, /* 0x04: ret */
+        0xf9401be7U, /* 0x08: ldr x7, [sp, #0x30] */
+        0xd2800010U, /* 0x0c: mov x16, #0 */
+        0xaa0003e0U, /* 0x10: mov x0, x0 (benign pad) */
+        0xd4001001U, /* 0x14: svc #0x80 */
+        0xd65f03c0U, /* 0x18: ret */
+        0xf9401be7U, /* 0x1c: indirect stack-arg stub (e.g. ADRP+ADD called) */
+        0xd2800010U, /* 0x20: mov x16, #0 */
+        0xd4001001U, /* 0x24: svc #0x80 */
+        0xd65f03c0U, /* 0x28: ret */
+        0xd65f03c0U  /* 0x2c: ret */
+    };
+    size_t ip_offs[4] = {0};
+    size_t nip = core_svc_find_trap_svc_sites((const uint8_t *)indirect_pad_text, sizeof(indirect_pad_text), ip_offs, 4U);
+    assert(nip == 2U);
+    assert(ip_offs[0] == 0x14U);
+    assert(ip_offs[1] == 0x24U);
     core_path_register_hidden_image("/usr/local/lib/CustomModule.dylib");
     assert(core_path_is_hidden_image("/usr/local/lib/CustomModule.dylib"));
     core_path_clear_dynamic_hidden_images();

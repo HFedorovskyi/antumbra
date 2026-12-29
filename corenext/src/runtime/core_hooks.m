@@ -1482,8 +1482,8 @@ static int hook_syscall(int number, ...) {
             log_event("BLOCK_SYSCALL_PTRACE", "deny_attach");
             return 0;
         }
-        if (number == SYS_access || number == SYS_open || number == SYS_stat ||
-            number == (int)CORE_SYS_stat64 || number == SYS_lstat ||
+        if (number == SYS_access || number == SYS_open || number == 398 /* SYS_open_nocancel */ ||
+            number == SYS_stat || number == (int)CORE_SYS_stat64 || number == SYS_lstat ||
             number == (int)CORE_SYS_lstat64 || number == SYS_readlink ||
             number == SYS_unmount || number == SYS_statfs || number == 345) {
             const char *p = (a0 >= 0x100000000ULL) ? (const char *)(uintptr_t)a0 : NULL;
@@ -1497,7 +1497,9 @@ static int hook_syscall(int number, ...) {
                     return -1;
                 }
             }
-        } else if (number == SYS_openat || number == 466 /* SYS_faccessat */) {
+        } else if (number == SYS_openat || number == 464 /* SYS_openat_nocancel */ ||
+                   number == 466 /* SYS_faccessat */ || number == 469 /* SYS_fstatat64 */ ||
+                   number == 473 /* SYS_readlinkat */) {
             const char *p = (a1 >= 0x100000000ULL) ? (const char *)(uintptr_t)a1 : NULL;
             if (p && !is_tweak_loading_thread()) {
                 int slot = hook_enter();
@@ -3130,6 +3132,84 @@ void core_next_register_hidden_image(const char *path, uintptr_t mh_addr) {
     if (path) {
         log_event("HIDE_TWEAK_IMG", path);
     }
+}
+
+static bool is_system_image_for_late_hide(const char *path, const char *main_exec) {
+    if (!path || path[0] == '\0') return false;
+    if (main_exec && strcmp(path, main_exec) == 0) return false;
+    if (strncmp(path, "/System/", 8) == 0) return false;
+    if (strncmp(path, "/usr/lib/system/", 16) == 0) return false;
+    if (strncmp(path, "/Developer/", 11) == 0) return false;
+    if (strcmp(path, "/usr/lib/dyld") == 0) return false;
+    return true;
+}
+
+__attribute__((visibility("default")))
+int core_next_load_late_tweaks(int mode, const char *custom_csv, const char *jb_root) {
+    if (!jb_root || jb_root[0] != '/') return 0;
+    if (mode != 1 && mode != 2) return 0;
+
+    uint32_t (*cnt_fn)(void) = orig_dyld_image_count ? orig_dyld_image_count : _dyld_image_count;
+    const char *(*name_fn)(uint32_t) = orig_dyld_get_image_name ? orig_dyld_get_image_name : _dyld_get_image_name;
+    const struct mach_header *(*hdr_fn)(uint32_t) = orig_dyld_get_image_header ? orig_dyld_get_image_header : _dyld_get_image_header;
+    void *(*dl_fn)(const char *, int) = orig_dlopen ? orig_dlopen : dlopen;
+
+    uint32_t prev_imgs = cnt_fn();
+    int loaded = 0;
+    core_next_set_tweak_loading(true);
+
+    if (mode == 1) {
+        char tl_path[PATH_MAX];
+        int n = snprintf(tl_path, sizeof(tl_path), "%s/usr/lib/TweakLoader.dylib", jb_root);
+        if (n > 0 && (size_t)n < sizeof(tl_path) && raw_access(tl_path, F_OK) == 0) {
+            void *h = dl_fn(tl_path, RTLD_NOW);
+            if (h) {
+                loaded++;
+                dlclose(h);
+            }
+        }
+    } else if (custom_csv && custom_csv[0] != '\0') {
+        char list_copy[1024];
+        strlcpy(list_copy, custom_csv, sizeof(list_copy));
+        char *cursor = list_copy;
+        while (cursor && *cursor != '\0') {
+            char *comma = strchr(cursor, ',');
+            if (comma) *comma = '\0';
+            const char *name = cursor;
+            while (*name == ' ' || *name == '\t') name++;
+            size_t nlen = strlen(name);
+            while (nlen > 0 && (name[nlen - 1] == ' ' || name[nlen - 1] == '\t')) nlen--;
+            if (nlen > 0 && nlen < 256) {
+                char clean[256];
+                memcpy(clean, name, nlen);
+                clean[nlen] = '\0';
+                if (strchr(clean, '/') == NULL && strstr(clean, "..") == NULL) {
+                    char full[PATH_MAX];
+                    int fn = snprintf(full, sizeof(full), "%s/usr/lib/TweakInject/%s", jb_root, clean);
+                    if (fn > 0 && (size_t)fn < sizeof(full) && raw_access(full, F_OK) == 0) {
+                        if (dl_fn(full, RTLD_NOW) != NULL) {
+                            loaded++;
+                        }
+                    }
+                }
+            }
+            cursor = comma ? (comma + 1) : NULL;
+        }
+    }
+
+    uint32_t after_imgs = cnt_fn();
+    const char *main_exec = name_fn(0);
+    for (uint32_t i = prev_imgs; i < after_imgs; i++) {
+        const char *nm = name_fn(i);
+        const struct mach_header *mh = hdr_fn(i);
+        if (is_system_image_for_late_hide(nm, main_exec)) {
+            core_next_register_hidden_image(nm, (uintptr_t)mh);
+        }
+    }
+
+    core_next_set_tweak_loading(false);
+    core_next_flush_diag_now();
+    return loaded;
 }
 
 __attribute__((visibility("default")))

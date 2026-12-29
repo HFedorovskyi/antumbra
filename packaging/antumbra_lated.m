@@ -20,6 +20,8 @@
 #include <sys/time.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <xpc/xpc.h>
+#include <xpc_private.h>
 
 extern char **environ;
 
@@ -346,7 +348,8 @@ static bool exec_path_is_blacklisted(const char *exec_path, const char *jbroot) 
     return match;
 }
 
-static bool precheck_main_exec_rules(task_t task, const char *jbroot, mach_vm_address_t *out_info_addr) {
+static bool precheck_main_exec_rules(task_t task, const char *jbroot, mach_vm_address_t *out_info_addr,
+                                    core_rule_eval_t *out_ev, core_inject_eval_t *out_inj) {
     struct task_dyld_info dyld_info;
     mach_vm_address_t info_addr = 0;
     for (int i = 0; i < 500; i++) {
@@ -383,8 +386,14 @@ static bool precheck_main_exec_rules(task_t task, const char *jbroot, mach_vm_ad
         }
         usleep(1000);
     }
-    if (main_exec[0] == '\0') return false;
-    if (!exec_path_is_blacklisted(main_exec, jbroot)) return false;
+    if (main_exec[0] == '\0') {
+        lated_dlog("precheck_no_exec");
+        return false;
+    }
+    if (!exec_path_is_blacklisted(main_exec, jbroot)) {
+        lated_dlog("precheck_not_bl exec=%s", main_exec);
+        return false;
+    }
 
     char targets_path[PATH_MAX], ov_path[PATH_MAX];
     char def_buf[8192], ov_buf[16384];
@@ -392,10 +401,19 @@ static bool precheck_main_exec_rules(task_t task, const char *jbroot, mach_vm_ad
     snprintf(ov_path, sizeof(ov_path), "%s/var/mobile/Library/Preferences/me.fedorovskyi.antumbra.targets.txt", jbroot);
     bool has_def = read_file_buf(targets_path, def_buf, sizeof(def_buf));
     bool has_ov = read_file_buf(ov_path, ov_buf, sizeof(ov_buf));
-    if (!has_def && !has_ov) return false;
+    if (!has_def && !has_ov) {
+        lated_dlog("precheck_no_rules exec=%s", main_exec);
+        return false;
+    }
 
     core_rule_eval_t ev = core_target_rule_eval_layers(has_def ? def_buf : NULL, has_ov ? ov_buf : NULL, main_exec);
-    return (ev.mode != CORE_RULE_NONE && ev.mode != CORE_RULE_OFF);
+    if (ev.mode == CORE_RULE_NONE || ev.mode == CORE_RULE_OFF) {
+        lated_dlog("precheck_rule_off mode=%d exec=%s", (int)ev.mode, main_exec);
+        return false;
+    }
+    if (out_ev) *out_ev = ev;
+    if (out_inj) *out_inj = core_target_inject_eval(has_ov ? ov_buf : NULL, main_exec);
+    return true;
 }
 
 static bool read_macho_text_range(task_t task, uint64_t base, uint64_t *out_start, uint64_t *out_end) {
@@ -465,11 +483,11 @@ static int count_thread_dyld_frames(task_t task, thread_act_t th, uint64_t dyld_
     return hits;
 }
 
-static bool wait_libsystem_initialized(task_t task, mach_vm_address_t info_addr,
+static bool wait_libsystem_initialized(task_t task, mach_vm_address_t info_addr, int max_iters,
                                        uint64_t *out_dyld_start, uint64_t *out_dyld_end) {
     if (out_dyld_start) *out_dyld_start = 0;
     if (out_dyld_end) *out_dyld_end = 0;
-    for (int i = 0; i < 8000; i++) {
+    for (int i = 0; i < max_iters; i++) {
         struct dyld_all_image_infos infos;
         mach_vm_size_t sz = sizeof(infos);
         if (mach_vm_read_overwrite(task, info_addr, sizeof(infos),
@@ -516,6 +534,52 @@ static bool wait_dyld_init_quiescent(task_t task, uint64_t dyld_start, uint64_t 
     return false;
 }
 
+static int lated_set_process_debugged(pid_t pid, bool fully_debugged) {
+    if (pid <= 1) return -1;
+    mach_port_t launchd_port = MACH_PORT_NULL;
+    if (task_get_bootstrap_port(mach_task_self(), &launchd_port) != KERN_SUCCESS ||
+        !MACH_PORT_VALID(launchd_port)) {
+        return -2;
+    }
+    xpc_object_t pipe = xpc_pipe_create_from_port(launchd_port, 0);
+    mach_port_deallocate(mach_task_self(), launchd_port);
+    if (!pipe) return -3;
+
+    xpc_object_t xdict = xpc_dictionary_create_empty();
+    xpc_dictionary_set_uint64(xdict, "jb-domain", 2ULL);
+    xpc_dictionary_set_uint64(xdict, "action", 1ULL);
+    xpc_dictionary_set_uint64(xdict, "pid", (uint64_t)pid);
+    xpc_dictionary_set_bool(xdict, "fully-debugged", fully_debugged);
+
+    xpc_object_t xreply = NULL;
+    int perr = xpc_pipe_routine_with_flags(pipe, xdict, &xreply, 0);
+    if (perr != 0 || !xreply) return -4;
+    int rc = (int)xpc_dictionary_get_int64(xreply, "result");
+    return rc;
+}
+
+static void add_remote_sandbox_ext(task_t task, mach_vm_address_t *str_cur,
+                                   uint64_t *r_ext, size_t *r_ext_cnt, size_t max_ext,
+                                   const char *path, bool with_exec) {
+    if (!path || !str_cur || !r_ext || !r_ext_cnt || *r_ext_cnt >= max_ext) return;
+    char rp[PATH_MAX];
+    if (!realpath(path, rp)) return;
+    char *tr = sandbox_extension_issue_file("com.apple.app-sandbox.read", rp, 0);
+    if (tr) {
+        uint64_t ra = write_remote_str(task, str_cur, tr);
+        if (ra) r_ext[(*r_ext_cnt)++] = ra;
+        free(tr);
+    }
+    if (with_exec && *r_ext_cnt < max_ext) {
+        char *tx = sandbox_extension_issue_file("com.apple.sandbox.executable", rp, 0);
+        if (tx) {
+            uint64_t ra = write_remote_str(task, str_cur, tx);
+            if (ra) r_ext[(*r_ext_cnt)++] = ra;
+            free(tx);
+        }
+    }
+}
+
 static void inject_corenext_into_pid(pid_t pid) {
     if (pid <= 1 || !g_rop_loop) return;
     struct timeval start_tv = {0, 0};
@@ -535,17 +599,26 @@ static void inject_corenext_into_pid(pid_t pid) {
     snprintf(ov_path, sizeof(ov_path), "%s/var/mobile/Library/Preferences/me.fedorovskyi.antumbra.targets.txt", jbroot);
 
     task_t task = MACH_PORT_NULL;
-    if (task_for_pid(mach_task_self(), pid, &task) != KERN_SUCCESS || task == MACH_PORT_NULL) return;
+    kern_return_t tfp_kr = task_for_pid(mach_task_self(), pid, &task);
+    if (tfp_kr != KERN_SUCCESS || task == MACH_PORT_NULL) {
+        lated_dlog("pid=%d tfp_err=%d", pid, tfp_kr);
+        return;
+    }
 
     /* Do ALL path checks, rule checks, VM alloc, and string writes while dyld is still booting. */
     mach_vm_address_t info_addr = 0;
-    if (!precheck_main_exec_rules(task, jbroot, &info_addr)) {
+    core_rule_eval_t ev = {0};
+    core_inject_eval_t inj = {0};
+    if (!precheck_main_exec_rules(task, jbroot, &info_addr, &ev, &inj)) {
+        lated_dlog("pid=%d precheck_fail", pid);
         mach_port_deallocate(mach_task_self(), task);
         return;
     }
 
     mach_vm_address_t rmem = 0;
-    if (mach_vm_allocate(task, &rmem, 0x40000, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) {
+    kern_return_t alloc_kr = mach_vm_allocate(task, &rmem, 0x40000, VM_FLAGS_ANYWHERE);
+    if (alloc_kr != KERN_SUCCESS) {
+        lated_dlog("pid=%d vm_alloc_err=%d", pid, alloc_kr);
         mach_port_deallocate(mach_task_self(), task);
         return;
     }
@@ -555,43 +628,79 @@ static void inject_corenext_into_pid(pid_t pid) {
     mach_vm_address_t pt_out = rmem + 0x39000ULL;
     mach_vm_address_t str_cur = rmem + 0x3a000ULL;
 
-    uint64_t r_ext[5] = {0};
+    uint64_t r_ext[32] = {0};
     size_t r_ext_cnt = 0;
-    const char *paths[4] = { dylib_path, targets_path, ov_path, "/tmp/corenext_diag.enable" };
-    for (int i = 0; i < 4 && r_ext_cnt < 5; i++) {
-        char rp[PATH_MAX];
-        if (!realpath(paths[i], rp)) continue;
-        char *tr = sandbox_extension_issue_file("com.apple.app-sandbox.read", rp, 0);
-        if (tr) {
-            uint64_t ra = write_remote_str(task, &str_cur, tr);
-            if (ra) r_ext[r_ext_cnt++] = ra;
-            free(tr);
-        }
-        if (i == 0 && r_ext_cnt < 5) {
-            char *tx = sandbox_extension_issue_file("com.apple.sandbox.executable", rp, 0);
-            if (tx) {
-                uint64_t ra = write_remote_str(task, &str_cur, tx);
-                if (ra) r_ext[r_ext_cnt++] = ra;
-                free(tx);
+    add_remote_sandbox_ext(task, &str_cur, r_ext, &r_ext_cnt, 32, dylib_path, true);
+    add_remote_sandbox_ext(task, &str_cur, r_ext, &r_ext_cnt, 32, targets_path, false);
+    add_remote_sandbox_ext(task, &str_cur, r_ext, &r_ext_cnt, 32, ov_path, false);
+    add_remote_sandbox_ext(task, &str_cur, r_ext, &r_ext_cnt, 32, "/tmp/corenext_diag.enable", false);
+
+    if (inj.mode == CORE_INJECT_ALL || inj.mode == CORE_INJECT_CUSTOM) {
+        char jb_lib[PATH_MAX], dyn_lib[PATH_MAX], jb_prefs[PATH_MAX];
+        snprintf(jb_lib, sizeof(jb_lib), "%s/usr/lib", jbroot);
+        snprintf(dyn_lib, sizeof(dyn_lib), "%s/Library/MobileSubstrate/DynamicLibraries", jbroot);
+        snprintf(jb_prefs, sizeof(jb_prefs), "%s/var/mobile/Library/Preferences", jbroot);
+        add_remote_sandbox_ext(task, &str_cur, r_ext, &r_ext_cnt, 32, jb_lib, true);
+        add_remote_sandbox_ext(task, &str_cur, r_ext, &r_ext_cnt, 32, dyn_lib, true);
+        add_remote_sandbox_ext(task, &str_cur, r_ext, &r_ext_cnt, 32, jb_prefs, false);
+        if (inj.mode == CORE_INJECT_ALL) {
+            char tl_path[PATH_MAX];
+            snprintf(tl_path, sizeof(tl_path), "%s/usr/lib/TweakLoader.dylib", jbroot);
+            add_remote_sandbox_ext(task, &str_cur, r_ext, &r_ext_cnt, 32, tl_path, true);
+        } else if (inj.custom_list[0] != '\0') {
+            char list_copy[1024];
+            strlcpy(list_copy, inj.custom_list, sizeof(list_copy));
+            char *cursor = list_copy;
+            while (cursor && *cursor != '\0' && r_ext_cnt < 30) {
+                char *comma = strchr(cursor, ',');
+                if (comma) *comma = '\0';
+                const char *name = cursor;
+                while (*name == ' ' || *name == '\t') name++;
+                size_t nlen = strlen(name);
+                while (nlen > 0 && (name[nlen - 1] == ' ' || name[nlen - 1] == '\t')) nlen--;
+                if (nlen > 0 && nlen < 256) {
+                    char clean[256];
+                    memcpy(clean, name, nlen);
+                    clean[nlen] = '\0';
+                    if (strchr(clean, '/') == NULL && strstr(clean, "..") == NULL) {
+                        char tw_path[PATH_MAX];
+                        snprintf(tw_path, sizeof(tw_path), "%s/usr/lib/TweakInject/%s", jbroot, clean);
+                        add_remote_sandbox_ext(task, &str_cur, r_ext, &r_ext_cnt, 32, tw_path, true);
+                    }
+                }
+                cursor = comma ? (comma + 1) : NULL;
             }
         }
     }
 
+    const char *tier_str = (ev.mode == CORE_RULE_STANDARD) ? "standard" : "hardened";
+    uint64_t rtk = write_remote_str(task, &str_cur, "__CN_TIER");
+    uint64_t rtv = write_remote_str(task, &str_cur, tier_str);
     uint64_t rk = write_remote_str(task, &str_cur, "__CN_JB_ROOT");
     uint64_t rv = write_remote_str(task, &str_cur, jbroot);
     uint64_t rd = write_remote_str(task, &str_cur, dylib_path);
+    uint64_t r_sym_tweaks = (inj.mode != CORE_INJECT_DISABLED)
+                                ? write_remote_str(task, &str_cur, "core_next_load_late_tweaks")
+                                : 0;
+    uint64_t r_csv = (inj.mode == CORE_INJECT_CUSTOM && inj.custom_list[0] != '\0')
+                         ? write_remote_str(task, &str_cur, inj.custom_list)
+                         : 0;
 
     uint64_t fn_pcreate = (uint64_t)core_strip_u64((uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "pthread_create_from_mach_thread"));
     uint64_t fn_consume = (uint64_t)core_strip_u64((uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "sandbox_extension_consume"));
     uint64_t fn_setenv = (uint64_t)core_strip_u64((uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "setenv"));
     uint64_t fn_dlopen = (uint64_t)core_strip_u64((uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "dlopen"));
+    uint64_t fn_dlsym = (uint64_t)core_strip_u64((uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "dlsym"));
     uint64_t fn_pexit = (uint64_t)core_strip_u64((uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "pthread_exit"));
 
-    lated_dlog("pid=%d prepared age=%ldms", pid, elapsed_ms(&start_tv));
+    lated_dlog("pid=%d prepared age=%ldms tier=%s inj=%d ext=%zu",
+               pid, elapsed_ms(&start_tv), tier_str, (int)inj.mode, r_ext_cnt);
 
     /* Wait for libSystemInitialized=1 and initial dyld initializers to unwind before dlopen(). */
     uint64_t dyld_start = 0, dyld_end = 0;
-    if (!wait_libsystem_initialized(task, info_addr, &dyld_start, &dyld_end)) {
+    int max_wait_iters = (elapsed_ms(&start_tv) > 15000L) ? 200 : 8000;
+    if (!wait_libsystem_initialized(task, info_addr, max_wait_iters, &dyld_start, &dyld_end)) {
+        lated_dlog("pid=%d libsys_timeout age=%ldms", pid, elapsed_ms(&start_tv));
         mach_vm_deallocate(task, rmem, 0x40000);
         mach_port_deallocate(mach_task_self(), task);
         return;
@@ -610,7 +719,9 @@ static void inject_corenext_into_pid(pid_t pid) {
     set_thread_pc_lr_sp(&bst, fn_pcreate, g_rop_loop, stack1);
 
     thread_act_t bth = MACH_PORT_NULL;
-    if (thread_create_running(task, ARM_THREAD_STATE64, (thread_state_t)&bst, ARM_THREAD_STATE64_COUNT, &bth) != KERN_SUCCESS) {
+    kern_return_t tc_kr = thread_create_running(task, ARM_THREAD_STATE64, (thread_state_t)&bst, ARM_THREAD_STATE64_COUNT, &bth);
+    if (tc_kr != KERN_SUCCESS) {
+        lated_dlog("pid=%d bth_create_err=%d", pid, tc_kr);
         mach_vm_deallocate(task, rmem, 0x40000);
         mach_port_deallocate(mach_task_self(), task);
         return;
@@ -648,6 +759,7 @@ static void inject_corenext_into_pid(pid_t pid) {
     mach_port_deallocate(mach_task_self(), bth);
 
     if (!pth) {
+        lated_dlog("pid=%d no_pth pt=%#llx", pid, (unsigned long long)pt_val);
         mach_vm_deallocate(task, rmem, 0x40000);
         mach_port_deallocate(mach_task_self(), task);
         return;
@@ -657,12 +769,30 @@ static void inject_corenext_into_pid(pid_t pid) {
     for (size_t i = 0; i < r_ext_cnt; i++) {
         (void)call_in_thread(pth, g_rop_loop, stack2, fn_consume, r_ext[i], 0, 0, &ret);
     }
+    if (rtk && rtv) {
+        (void)call_in_thread(pth, g_rop_loop, stack2, fn_setenv, rtk, rtv, 1, &ret);
+    }
     if (rk && rv) {
         (void)call_in_thread(pth, g_rop_loop, stack2, fn_setenv, rk, rv, 1, &ret);
     }
     int drc = rd ? call_in_thread(pth, g_rop_loop, stack2, fn_dlopen, rd, 2, 0, &ret) : -9;
     lated_dlog("pid=%d ready=%ldms done=%ldms drc=%d handle=%#llx",
                pid, ready_age, elapsed_ms(&start_tv), drc, (unsigned long long)ret);
+
+    if (drc == 0 && ret != 0 && r_sym_tweaks && fn_dlsym && rv) {
+        int dbg_rc = lated_set_process_debugged(pid, true);
+        lated_dlog("pid=%d set_dbg rc=%d", pid, dbg_rc);
+        uint64_t fn_tw = 0;
+        int src = call_in_thread(pth, g_rop_loop, stack2, fn_dlsym, ret, r_sym_tweaks, 0, &fn_tw);
+        if (src == 0 && fn_tw != 0) {
+            uint64_t tw_ret = 0;
+            int trc = call_in_thread(pth, g_rop_loop, stack2, core_strip_u64(fn_tw),
+                                     (uint64_t)inj.mode, r_csv, rv, &tw_ret);
+            lated_dlog("pid=%d tweaks_rc=%d loaded=%lld", pid, trc, (long long)tw_ret);
+        } else {
+            lated_dlog("pid=%d tweaks_dlsym_rc=%d fn=%#llx", pid, src, (unsigned long long)fn_tw);
+        }
+    }
 
     if (thread_suspend(pth) == KERN_SUCCESS) {
         arm_thread_state64_t st;
@@ -796,9 +926,10 @@ int main(void) {
             if (!bundle_id_is_blacklisted(displayID)) return;
             NSNumber *pidNum = [info objectForKey:NSSTR("SBApplicationStateProcessIDKey")];
             NSNumber *stNum = [info objectForKey:NSSTR("SBApplicationStateKey")];
+            pid_t pid = pidNum ? (pid_t)[pidNum intValue] : -1;
+            unsigned int st = stNum ? [stNum unsignedIntValue] : 0U;
+            lated_dlog("bks_bl id=%s pid=%d st=%u", displayID ? [displayID UTF8String] : "?", pid, st);
             if (!pidNum || !stNum) return;
-            unsigned int st = [stNum unsignedIntValue];
-            pid_t pid = (pid_t)[pidNum intValue];
             if (pid <= 1 || st == 0U || st == 1U) return;
             if (!claim_proc_once(pid)) return;
             dispatch_async(q, ^{

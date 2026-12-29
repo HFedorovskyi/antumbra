@@ -112,7 +112,7 @@ static core_rule_mode_t cg_builtin_app_rule(const char *exec_path) {
         while (*p != '\0' && *p != '/') p++;
         uint64_t h = cg_fnv1a64_n(seg, (size_t)(p - seg));
         if (h == 0xaeeb050d30227261ULL) return CORE_RULE_HARDENED;
-        if (h == 0x24248577a5e80db4ULL || h == 0x625ea89cb12ca201ULL) {
+        if (h == 0x625ea89cb12ca201ULL) {
             return CORE_RULE_OFF;
         }
     }

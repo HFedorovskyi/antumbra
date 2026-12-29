@@ -142,7 +142,7 @@ build_lated() {
         -miphoneos-version-min=15.0 \
         -isysroot "$IOS_SDK" \
         -O2 -Wall -Wextra -Werror -fobjc-arc \
-        -Icorenext/include -Icorenext/src \
+        -Icorenext/include -Icorenext/src -Isystemhook-shim/deps/include \
         -framework Foundation -framework Security \
         -o packaging/build/antumbra-lated \
         packaging/antumbra_lated.m corenext/src/policy/crash_guard.c
@@ -164,7 +164,7 @@ case "${1:-deb}" in
         build_prefs
         build_blacklist
         build_lated
-        bash "$ROOT/packaging/build_deb.sh" "${2:-5.1.23}"
+        bash "$ROOT/packaging/build_deb.sh" "${2:-5.1.24}"
         ;;
     *) echo "usage: $0 [test|corenext|shim|prefs|blacklist|lated|deb [version]]" >&2; exit 2 ;;
 esac

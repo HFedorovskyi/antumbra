@@ -53,6 +53,50 @@ bool core_svc_encode_stub(uint8_t out_stub[CORE_SVC_STUB_BYTES],
     return true;
 }
 
+static uint32_t read_u32_le(const uint8_t *p) {
+    uint32_t v = 0;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+static bool is_benign_trap_pad(uint32_t insn) {
+    if (insn == 0xd503201fU) return true; /* nop */
+    /* mov xR, xR (0xaa0003e0 | (rm << 16) | rd, with rm == rd and rn == 31) */
+    if ((insn & 0xffe0ffe0U) == 0xaa0003e0U &&
+        ((insn >> 16) & 0x1fU) == (insn & 0x1fU)) {
+        return true;
+    }
+    return false;
+}
+
+static bool is_stack_syscall0_stub(const uint8_t *code_buf, size_t nwords,
+                                   size_t idx, size_t *out_svc_word) {
+    if (idx + 2U >= nwords) return false;
+    uint32_t w = read_u32_le(code_buf + idx * 4U);
+    /* ldr x7, [sp, #0x30] precedes indirect SYS_syscall(0) stack-arg dispatchers. */
+    if (w != 0xf9401be7U) return false;
+    size_t limit = idx + 6U;
+    if (limit > nwords) limit = nwords;
+    for (size_t m = idx + 1U; m < limit; m++) {
+        uint32_t mw = read_u32_le(code_buf + m * 4U);
+        if (mw == 0xd2800010U || mw == 0x52800010U) {
+            size_t slim = m + 4U;
+            if (slim > nwords) slim = nwords;
+            for (size_t s = m + 1U; s < slim; s++) {
+                uint32_t sw = read_u32_le(code_buf + s * 4U);
+                if (sw == 0xd4001001U) {
+                    if (out_svc_word) *out_svc_word = s;
+                    return true;
+                }
+                if (!is_benign_trap_pad(sw)) break;
+            }
+            break;
+        }
+        if (!is_benign_trap_pad(mw)) break;
+    }
+    return false;
+}
+
 bool core_svc_has_antitamper_trap(const uint8_t *code_buf, size_t code_size) {
     if (!code_buf || code_size < 8U) return false;
     size_t nwords = code_size / 4U;
@@ -66,14 +110,11 @@ bool core_svc_has_antitamper_trap(const uint8_t *code_buf, size_t code_size) {
         if (w0 == 0xd2800350U && w1 == 0xd4001001U) {
             return true; /* mov x16, #0x1a; svc #0x80 (inline ptrace) */
         }
+        if (is_stack_syscall0_stub(code_buf, nwords, i, NULL)) {
+            return true;
+        }
     }
     return false;
-}
-
-static uint32_t read_u32_le(const uint8_t *p) {
-    uint32_t v = 0;
-    memcpy(&v, p, sizeof(v));
-    return v;
 }
 
 void core_svc_find_obf_probe_sites(const uint8_t *code_buf, size_t code_size,
@@ -171,23 +212,35 @@ size_t core_svc_find_trap_svc_sites(const uint8_t *code_buf, size_t code_size,
         if (limit > nwords) limit = nwords;
         for (size_t j = tw; j + 1U < limit; j++) {
             uint32_t iw = read_u32_le(code_buf + j * 4U);
-            if ((iw == 0xd2800010U || iw == 0x52800010U) &&
-                read_u32_le(code_buf + (j + 1U) * 4U) == 0xd4001001U) {
-                size_t svc_off = (j + 1U) * 4U;
-                bool found = false;
-                for (size_t k = 0; k < ndisp; k++) {
-                    if (disps[k].off == svc_off) {
-                        disps[k].callers++;
-                        found = true;
+            if (iw == 0xd2800010U || iw == 0x52800010U) {
+                size_t svc_w = 0;
+                size_t slim = j + 4U;
+                if (slim > nwords) slim = nwords;
+                for (size_t s = j + 1U; s < slim; s++) {
+                    uint32_t sw = read_u32_le(code_buf + s * 4U);
+                    if (sw == 0xd4001001U) {
+                        svc_w = s;
                         break;
                     }
+                    if (!is_benign_trap_pad(sw)) break;
                 }
-                if (!found && ndisp < 32U) {
-                    disps[ndisp].off = svc_off;
-                    disps[ndisp].callers = 1U;
-                    ndisp++;
+                if (svc_w != 0) {
+                    size_t svc_off = svc_w * 4U;
+                    bool found = false;
+                    for (size_t k = 0; k < ndisp; k++) {
+                        if (disps[k].off == svc_off) {
+                            disps[k].callers++;
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (!found && ndisp < 32U) {
+                        disps[ndisp].off = svc_off;
+                        disps[ndisp].callers = 1U;
+                        ndisp++;
+                    }
+                    break;
                 }
-                break;
             }
             if (iw == 0xd65f03c0U || (iw & 0xffe0001fU) == 0xd4200000U) break;
         }
@@ -212,6 +265,18 @@ size_t core_svc_find_trap_svc_sites(const uint8_t *code_buf, size_t code_size,
         if (read_u32_le(code_buf + i * 4U) == 0xd2800350U &&
             read_u32_le(code_buf + (i + 1U) * 4U) == 0xd4001001U) {
             size_t svc_off = (i + 1U) * 4U;
+            bool dup = false;
+            for (size_t k = 0; k < out_n; k++) {
+                if (out_offs[k] == svc_off) { dup = true; break; }
+            }
+            if (!dup) out_offs[out_n++] = svc_off;
+        }
+    }
+
+    for (size_t i = 0; i + 2U < nwords && out_n < max_offs; i++) {
+        size_t svc_w = 0;
+        if (is_stack_syscall0_stub(code_buf, nwords, i, &svc_w)) {
+            size_t svc_off = svc_w * 4U;
             bool dup = false;
             for (size_t k = 0; k < out_n; k++) {
                 if (out_offs[k] == svc_off) { dup = true; break; }

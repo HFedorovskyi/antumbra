@@ -26,6 +26,7 @@ void core_next_set_shim_range(uintptr_t start, uintptr_t end);
 void core_next_set_tweak_loading(bool loading);
 bool core_next_is_tweak_loading(void);
 void core_next_register_hidden_image(const char *path, uintptr_t mh);
+int core_next_load_late_tweaks(int mode, const char *custom_csv, const char *jb_root);
 bool core_next_is_hidden_image(const char *path);
 void core_next_set_dyld_raws(uint32_t (*raw_count)(void),
                              const char *(*raw_name)(uint32_t),

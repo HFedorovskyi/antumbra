@@ -1339,13 +1339,13 @@ static id detail_title_footer(id self, SEL _cmd, id tableView, NSInteger section
     }
     if (section == 1) {
         if ([[entry objectForKey:NSSTR("inBlacklist")] boolValue]) {
-            return NSSTR("Remove this app from Dopamine ProcessBlacklist to enable CoreNext + Tweak injection.");
+            return NSSTR("This app is in Dopamine ProcessBlacklist. antumbra-lated handles late CoreNext and configured tweak injection.");
         }
         return NSSTR("Loaded tweaks are hidden from dyld/NSBundle queries. If crashes occur twice, Crash Guard auto-disables tweaks first while keeping CoreNext active. Note: __TEXT hooks may still fail on anti-tamper Hardened targets.");
     }
     if (section == 3) {
         if ([[entry objectForKey:NSSTR("inBlacklist")] boolValue]) {
-            return NSSTR("This app is in Dopamine ProcessBlacklist. antumbra-lated handles late CoreNext injection.");
+            return NSSTR("This app is in Dopamine ProcessBlacklist. antumbra-lated handles late CoreNext + tweak injection.");
         }
         return NSSTR("Tap Pattern or Bundle ID to copy to clipboard.");
     }
@@ -2394,7 +2394,7 @@ static NSBundle *antumbra_prefs_bundle(void) {
 static NSString *root_bundle_version(void) {
     NSBundle *b = antumbra_prefs_bundle();
     NSString *v = [b objectForInfoDictionaryKey:NSSTR("CFBundleShortVersionString")];
-    return (v && v.length > 0) ? v : NSSTR("5.1.23");
+    return (v && v.length > 0) ? v : NSSTR("5.1.24");
 }
 
 static UIView *root_build_or_update_hero(id self) {

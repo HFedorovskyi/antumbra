@@ -133,26 +133,62 @@ static bool path_is_restricted_normalized(const char *norm) {
     static const char *const restricted_prefixes[] = {
         "/var/jb",
         "/private/preboot",
+        "/jb",
+        "/.bootstrapped_electra",
+        "/.cydia_no_stash",
+        "/.installed_unc0ver",
         "/var/lib/apt",
         "/var/lib/cydia",
+        "/var/lib/dpkg",
         "/var/cache/apt",
+        "/var/log/apt",
+        "/var/binpack",
+        "/var/checkra1n.dmg",
         "/var/stash",
         "/Applications/Cydia.app",
         "/Applications/Sileo.app",
         "/Applications/Zebra.app",
         "/Library/MobileSubstrate",
+        "/Library/PreferenceBundles",
         "/usr/libexec/cydia",
         "/private/var/tmp/cydia.log",
         "/var/tmp/cydia.log",
         "/var/log/syslog",
         "/usr/lib/TweakInject",
         "/usr/lib/systemhook.dylib",
+        "/usr/lib/libjailbreak.dylib",
+        "/usr/lib/libhooker.dylib",
+        "/usr/lib/libsubstitute.dylib",
+        "/usr/lib/substrate",
+        "/usr/lib/Cephei.framework",
+        "/usr/share/jailbreak",
     };
 
     for (size_t i = 0; i < sizeof(restricted_prefixes) / sizeof(restricted_prefixes[0]); i++) {
         if (starts_with_prefix(norm, restricted_prefixes[i]) ||
             starts_with_prefix(canonical, restricted_prefixes[i])) {
             return true;
+        }
+    }
+
+    static const char kPrefsDir[] = "/var/mobile/Library/Preferences/";
+    if (strncmp(canonical, kPrefsDir, sizeof(kPrefsDir) - 1U) == 0) {
+        const char *fn = canonical + (sizeof(kPrefsDir) - 1U);
+        static const char *const restricted_pref_prefixes[] = {
+            "me.jjolano.",
+            "com.opa334.",
+            "me.fedorovskyi.",
+            "ABPattern",
+            "org.coolstar.",
+            "org.saurik.",
+            "com.saurik.",
+            "kr.iolate.",
+        };
+        for (size_t i = 0; i < sizeof(restricted_pref_prefixes) / sizeof(restricted_pref_prefixes[0]); i++) {
+            size_t plen = strlen(restricted_pref_prefixes[i]);
+            if (strncmp(fn, restricted_pref_prefixes[i], plen) == 0) {
+                return true;
+            }
         }
     }
 
