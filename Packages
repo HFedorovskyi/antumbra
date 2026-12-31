@@ -159,3 +159,22 @@ Author: HRYHORII FEDOROVSKYI, opa334 (Dopamine systemhook base)
 Icon: https://hfedorovskyi.github.io/antumbra/CydiaIcon.png
 Name: Antumbra
 
+Package: me.fedorovskyi.vespera
+Version: 1.0.26
+Architecture: iphoneos-arm64
+Maintainer: HRYHORII FEDOROVSKYI <h.fedorovskyi@outlook.com>
+Depends: firmware (>= 15.0), ellekit
+Recommends: preferenceloader
+Conflicts: me.fedorovskyi.satellanext
+Replaces: me.fedorovskyi.satellanext
+Filename: debs/me.fedorovskyi.vespera_1.0.26_iphoneos-arm64.deb
+Size: 81160
+MD5sum: 3ce44930d7efd4074b08cc8e6730941a
+SHA1: 777832481a06c3cc9f191df2004a135ab573da8b
+SHA256: 2d624f9915b3669f723a23d348b9829b627e48fa5fd8879c35141df0455d883f
+Section: Tweaks
+Description: Rootless StoreKit 1/2, local PKCS#7 receipt, and client purchase-SDK simulation tweak (iOS 15-18).
+Author: HRYHORII FEDOROVSKYI
+Icon: https://hfedorovskyi.github.io/antumbra/VesperaIcon.png
+Name: Vespera
+
