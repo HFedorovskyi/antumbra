@@ -50,6 +50,7 @@ static bool bundle_id_in_default_sync_set(NSString *bid) {
         0xa91c4a67bad733c0ULL,
         0x0690c831ae9da93eULL,
         0x5b2861adcffc1969ULL,
+        0xc5ad726bb5e6a1f2ULL,
     };
     uint64_t h = fnv1a64_utf8([bid UTF8String]);
     for (size_t i = 0; i < sizeof(kDefaultBundleHashes) / sizeof(kDefaultBundleHashes[0]); i++) {
@@ -117,6 +118,18 @@ static NSString *suffix_for_executable_path(NSString *exe) {
         stringByAppendingString:exeName];
 }
 
+static bool app_has_interposing_runtime_framework(NSFileManager *fm, NSString *appDir) {
+    if (!fm || !appDir || appDir.length == 0) return false;
+    NSString *fwDir = [appDir stringByAppendingPathComponent:NSSTR("Frameworks")];
+    NSArray<NSString *> *entries = [fm contentsOfDirectoryAtPath:fwDir error:nil];
+    for (NSString *entry in entries) {
+        if (fnv1a64_utf8([entry UTF8String]) == 0x081f5c6c18952dbfULL) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static void collect_default_sync_executables(NSSet<NSString *> *removeSet,
                                              NSSet<NSString *> *staleSuffixes,
                                              NSMutableSet<NSString *> *managedSuffixes,
@@ -153,7 +166,8 @@ static void collect_default_sync_executables(NSSet<NSString *> *removeSet,
             if (![fm fileExistsAtPath:exe]) continue;
             NSString *suf = suffix_for_executable_path(exe);
             if (!suf) continue;
-            BOOL isDefault = bundle_id_in_default_sync_set(bid);
+            BOOL isDefault = bundle_id_in_default_sync_set(bid) ||
+                             app_has_interposing_runtime_framework(fm, appDir);
             BOOL isStaleRefresh = (staleSuffixes && [staleSuffixes containsObject:suf]);
             if (!isDefault && !isStaleRefresh) {
                 continue;

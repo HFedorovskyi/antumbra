@@ -68,6 +68,22 @@ typedef struct {
 
 static uint64_t g_rop_loop = 0;
 
+static void safe_port_dealloc(mach_port_t port) {
+    if (port == MACH_PORT_NULL || port == MACH_PORT_DEAD) return;
+    mach_port_type_t ptype = 0;
+    if (mach_port_type(mach_task_self(), port, &ptype) == KERN_SUCCESS &&
+        (ptype & MACH_PORT_TYPE_ALL_RIGHTS) != 0) {
+        mach_port_deallocate(mach_task_self(), port);
+    }
+}
+
+static bool task_is_suspended(task_t task) {
+    struct task_basic_info tbi;
+    mach_msg_type_number_t cnt = TASK_BASIC_INFO_COUNT;
+    if (task_info(task, TASK_BASIC_INFO, (task_info_t)&tbi, &cnt) != KERN_SUCCESS) return false;
+    return tbi.suspend_count > 0;
+}
+
 static void lated_dlog(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static void lated_dlog(const char *fmt, ...) {
     if (access("/tmp/corenext_diag.enable", F_OK) != 0) return;
@@ -525,7 +541,7 @@ static bool wait_dyld_init_quiescent(task_t task, uint64_t dyld_start, uint64_t 
             if (dyld_frames < 0 || dyld_frames >= 4 || (pc_in_dyld && dyld_frames >= 3)) {
                 busy = true;
             }
-            mach_port_deallocate(mach_task_self(), th_list[t]);
+            safe_port_dealloc(th_list[t]);
         }
         vm_deallocate(mach_task_self(), (vm_address_t)th_list, (vm_size_t)th_cnt * sizeof(thread_act_t));
         if (!busy) return true;
@@ -542,7 +558,7 @@ static int lated_set_process_debugged(pid_t pid, bool fully_debugged) {
         return -2;
     }
     xpc_object_t pipe = xpc_pipe_create_from_port(launchd_port, 0);
-    mach_port_deallocate(mach_task_self(), launchd_port);
+    safe_port_dealloc(launchd_port);
     if (!pipe) return -3;
 
     xpc_object_t xdict = xpc_dictionary_create_empty();
@@ -605,13 +621,19 @@ static void inject_corenext_into_pid(pid_t pid) {
         return;
     }
 
+    if (task_is_suspended(task)) {
+        lated_dlog("pid=%d suspended_skip", pid);
+        safe_port_dealloc(task);
+        return;
+    }
+
     /* Do ALL path checks, rule checks, VM alloc, and string writes while dyld is still booting. */
     mach_vm_address_t info_addr = 0;
     core_rule_eval_t ev = {0};
     core_inject_eval_t inj = {0};
     if (!precheck_main_exec_rules(task, jbroot, &info_addr, &ev, &inj)) {
         lated_dlog("pid=%d precheck_fail", pid);
-        mach_port_deallocate(mach_task_self(), task);
+        safe_port_dealloc(task);
         return;
     }
 
@@ -619,7 +641,7 @@ static void inject_corenext_into_pid(pid_t pid) {
     kern_return_t alloc_kr = mach_vm_allocate(task, &rmem, 0x40000, VM_FLAGS_ANYWHERE);
     if (alloc_kr != KERN_SUCCESS) {
         lated_dlog("pid=%d vm_alloc_err=%d", pid, alloc_kr);
-        mach_port_deallocate(mach_task_self(), task);
+        safe_port_dealloc(task);
         return;
     }
 
@@ -702,13 +724,20 @@ static void inject_corenext_into_pid(pid_t pid) {
     if (!wait_libsystem_initialized(task, info_addr, max_wait_iters, &dyld_start, &dyld_end)) {
         lated_dlog("pid=%d libsys_timeout age=%ldms", pid, elapsed_ms(&start_tv));
         mach_vm_deallocate(task, rmem, 0x40000);
-        mach_port_deallocate(mach_task_self(), task);
+        safe_port_dealloc(task);
         return;
     }
     long ready_age = elapsed_ms(&start_tv);
     bool q_ok = wait_dyld_init_quiescent(task, dyld_start, dyld_end);
     lated_dlog("pid=%d ready=%ldms safe=%ldms q=%d",
                pid, ready_age, elapsed_ms(&start_tv), q_ok ? 1 : 0);
+
+    if (task_is_suspended(task)) {
+        lated_dlog("pid=%d suspended_before_bth", pid);
+        mach_vm_deallocate(task, rmem, 0x40000);
+        safe_port_dealloc(task);
+        return;
+    }
 
     arm_thread_state64_t bst;
     memset(&bst, 0, sizeof(bst));
@@ -723,7 +752,7 @@ static void inject_corenext_into_pid(pid_t pid) {
     if (tc_kr != KERN_SUCCESS) {
         lated_dlog("pid=%d bth_create_err=%d", pid, tc_kr);
         mach_vm_deallocate(task, rmem, 0x40000);
-        mach_port_deallocate(mach_task_self(), task);
+        safe_port_dealloc(task);
         return;
     }
 
@@ -741,7 +770,10 @@ static void inject_corenext_into_pid(pid_t pid) {
     uint64_t rop_stripped = core_strip_u64(g_rop_loop);
     if (pt_val != 0 && task_threads(task, &th_list, &th_cnt) == KERN_SUCCESS && th_list) {
         for (mach_msg_type_number_t i = 0; i < th_cnt; i++) {
-            if (th_list[i] == bth) continue;
+            if (th_list[i] == bth) {
+                safe_port_dealloc(th_list[i]);
+                continue;
+            }
             arm_thread_state64_t ts;
             mach_msg_type_number_t cnt = ARM_THREAD_STATE64_COUNT;
             if (!pth && thread_get_state(th_list[i], ARM_THREAD_STATE64, (thread_state_t)&ts, &cnt) == KERN_SUCCESS) {
@@ -750,18 +782,18 @@ static void inject_corenext_into_pid(pid_t pid) {
                     continue;
                 }
             }
-            mach_port_deallocate(mach_task_self(), th_list[i]);
+            safe_port_dealloc(th_list[i]);
         }
         vm_deallocate(mach_task_self(), (vm_address_t)th_list, (vm_size_t)th_cnt * sizeof(thread_act_t));
     }
 
     thread_terminate(bth);
-    mach_port_deallocate(mach_task_self(), bth);
+    safe_port_dealloc(bth);
 
     if (!pth) {
         lated_dlog("pid=%d no_pth pt=%#llx", pid, (unsigned long long)pt_val);
         mach_vm_deallocate(task, rmem, 0x40000);
-        mach_port_deallocate(mach_task_self(), task);
+        safe_port_dealloc(task);
         return;
     }
 
@@ -814,8 +846,8 @@ static void inject_corenext_into_pid(pid_t pid) {
         }
     }
 
-    mach_port_deallocate(mach_task_self(), pth);
-    mach_port_deallocate(mach_task_self(), task);
+    safe_port_dealloc(pth);
+    safe_port_dealloc(task);
 }
 
 static void configure_jetsam_policy(void) {
@@ -917,11 +949,13 @@ int main(void) {
         Class cls = NSClassFromString(NSSTR("BKSApplicationStateMonitor"));
         if (!cls) return 1;
 
-        id monitor = [[cls alloc] initWithBundleIDs:nil states:0xffffffffU];
-        if (!monitor) return 1;
+        static id s_monitor = nil;
+        static dispatch_queue_t s_q = nil;
+        s_monitor = [[cls alloc] initWithBundleIDs:nil states:0xffffffffU];
+        if (!s_monitor) return 1;
 
-        dispatch_queue_t q = dispatch_queue_create("me.fedorovskyi.antumbra.lated", DISPATCH_QUEUE_CONCURRENT);
-        [monitor setHandler:^(NSDictionary *info) {
+        s_q = dispatch_queue_create("me.fedorovskyi.antumbra.lated", DISPATCH_QUEUE_CONCURRENT);
+        [s_monitor setHandler:^(NSDictionary *info) {
             NSString *displayID = [info objectForKey:NSSTR("SBApplicationStateDisplayIDKey")];
             if (!bundle_id_is_blacklisted(displayID)) return;
             NSNumber *pidNum = [info objectForKey:NSSTR("SBApplicationStateProcessIDKey")];
@@ -930,14 +964,13 @@ int main(void) {
             unsigned int st = stNum ? [stNum unsignedIntValue] : 0U;
             lated_dlog("bks_bl id=%s pid=%d st=%u", displayID ? [displayID UTF8String] : "?", pid, st);
             if (!pidNum || !stNum) return;
-            if (pid <= 1 || st == 0U || st == 1U) return;
+            if (pid <= 1 || st == 0U || st == 1U || st == 2U) return;
             if (!claim_proc_once(pid)) return;
-            dispatch_async(q, ^{
+            dispatch_async(s_q, ^{
                 inject_corenext_into_pid(pid);
             });
         }];
-
-        CFRunLoopRun();
     }
+    dispatch_main();
     return 0;
 }
